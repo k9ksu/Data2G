@@ -32,7 +32,7 @@ inline constexpr int VERSION = 3;
 inline constexpr int UNREAD = -1;  // read_burst_control's first data slot for a control in a format this station doesn't read
 inline constexpr int DUP = 0x08;  // the control header's dup bit: each control codeword sent twice, RV 0 then RV 1
 inline constexpr int T_GROUP = 1, T_GROUP_FROM = 2, T_REPORTS = 3;  // control TLVs
-inline constexpr int T_APP = 4;  // control TLV: the group's app bytes in the control's spare room (docs/broadcast.md §3a)
+inline constexpr int T_APP = 127;  // control TLV (top of the ignorable range, clear of upstream's numbers): the group's app bytes in the control's spare room (docs/broadcast.md §3a)
 // queue kinds past the KISS command nibbles 0..15 (§3a): an app item that may start a burst (control-only when no
 // frame goes with it), one that only rides in a burst that goes anyway, and a data frame that only rides in the
 // slack of a burst's last data codeword. RxFrame::cmd APP: a heard burst's app bytes, ahead of its frames.

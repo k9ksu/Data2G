@@ -88,7 +88,7 @@ VERSION = 3
 UNREAD = -1  # read_burst_control's first data slot for a control in a format this station doesn't read
 DUP = 0x08  # the control header's dup bit: each control codeword sent twice, RV 0 then RV 1
 T_GROUP, T_GROUP_FROM, T_REPORTS = 1, 2, 3  # control TLVs (docs/broadcast.md §3)
-T_APP = 4  # control TLV: the group's application bytes, in the control's spare room (docs/broadcast.md §3a; ignorable)
+T_APP = 127  # control TLV (top of the ignorable range, left clear of upstream's numbers): the group's application bytes, in the control's spare room (docs/broadcast.md §3a; ignorable)
 # queue kinds past the KISS command nibbles 0..15 (docs/broadcast.md §3a): an app item for the control (APP: may
 # start a burst, control-only when no frame goes with it), one that only rides in a burst that goes anyway
 # (APP_FILL), and a data frame that only rides in the slack of a burst's last data codeword (FILL)

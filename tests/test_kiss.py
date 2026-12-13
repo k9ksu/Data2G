@@ -689,7 +689,7 @@ def test_an_unknown_ignorable_tlv_is_stepped_over():
     another burst's here (the data's masks are not this group's), so the burst is heard and its data lost."""
     b = KissLink(cap=2)
     n = b.open("CHAT")
-    _, got = heard(future_burst("qpsk-r1/2", version=3, tlv=77), b, seed=3)  # 4 goes to T_APP (§3a)
+    _, got = heard(future_burst("qpsk-r1/2", version=3, tlv=77), b, seed=3)  # 127 is T_APP (§3a)
     assert got == [] and b.events[0].startswith(f"BCAST {n} HEARD")
 
 

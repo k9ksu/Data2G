@@ -135,7 +135,7 @@ and reads any codeword. A mask only decides whose CRC check passes.
   | group (1) | packed group, 8 B | every burst except port 0's (absent means "KISS 0", and its key) |
   | group+from (2) | group and sender, 15 B (120 bits packed together) | in place of group, when the port asks for it |
   | reports (3) | sender hash (2 B), then per station [hash 2 B][mode code << 2 \| size hint] | a port with rate shifting on (§4) |
-  | app (4) | the group's application bytes, opaque to Data2G (§3a) | when the port's app has queued app items that fit |
+  | app (127) | the group's application bytes, opaque to Data2G (§3a) | when the port's app has queued app items that fit |
 
   - group+from on CPM: 1 + 2 + 15 = 18 B, which fits 20 B. Separate group and from TLVs
     would be 1 + 10 + 10 = 21 B, which doesn't fit.
@@ -196,10 +196,10 @@ bytes in that spare room, in an ignorable TLV, and a burst that carries nothing 
 control alone: about 1.44 s less air on n10, where a short line took a control and one data codeword.
 Stations without this read the burst as before: the group, the sender, and no frames.
 
-- **On air:** TLV type 4 (`T_APP`), after the group (and reports) TLVs, in the control codewords the
+- **On air:** TLV type 127 (`T_APP`), after the group (and reports) TLVs, in the control codewords the
   burst sends anyway. It never adds a control codeword. Its value is the concatenation of the app
   items that fit, in queue order, each whole; Data2G doesn't delimit them, so an app makes its items
-  self-delimiting. At most 255 bytes. No version change: type 4 is ignorable, so a 1.0 receiver steps
+  self-delimiting. At most 255 bytes. No version change: type 127 is ignorable, so a 1.0 receiver steps
   over it by its length (§3), and a control-only burst (no data codewords) is a burst whose data is
   empty: `HEARD`, no frames.
 - **Room:** the control's codewords x bytes per codeword, less the header, the group TLV, the

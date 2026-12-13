@@ -12,7 +12,7 @@ Base: Data2G v1.0.0-beta3 (`5bd22dd`).
 
 Spec: [docs/broadcast.md section 3a](docs/broadcast.md#3a-app-data-in-the-control-k9ksu-fork).
 
-- **On air:** a new ignorable control TLV, type 4 (`T_APP`), carries an application's bytes in the
+- **On air:** a new ignorable control TLV, type 127 (`T_APP`, the top of the ignorable range, so upstream keeps 4 and up), carries an application's bytes in the
   spare room of a broadcast burst's control codewords. A burst that carries only app bytes goes as the
   control alone, with no data codewords. No protocol or format version changes: a Standard Version
   station reads these bursts as before (the group, the sender, `HEARD`, no frames) and skips the TLV.
