@@ -24,6 +24,10 @@ SETHARDWARE = 0x06
 # reference; RXMODE, host to app, the mode of the burst whose frames follow.
 SUB_REF = 0x11
 SUB_RXMODE = 0x12
+SUB_APP = 0x13  # host to app: a heard burst's app bytes (T_APP), on its group's port (docs/broadcast.md §3a)
+# app_command's kinds, as data2g.kisslink's queue kinds (APP, APP_FILL, FILL), and APP CLEAR
+APP, APP_FILL, FILL, APP_CLEAR = 16, 17, 18, 19
+APP_MAX, FILL_MAX = 255, 256  # app item bytes (one TLV length byte); a filler is a frame
 
 
 def is_data(cmd: int, payload: bytes) -> bool:
@@ -54,6 +58,51 @@ def rxmode_command(payload: bytes) -> bool | None:
     gets RXMODE frames, docs/broadcast.md §5) -> True / False; None for
     anything else (_on_off)."""
     return _on_off(payload, "RXMODE")
+
+
+def _words(payload: bytes) -> list[str]:
+    """A SETHARDWARE text payload's words, as _on_off splits them, upper-cased."""
+    return [w.upper() for w in payload.translate(bytes.maketrans(b"\0\t\n\r ", b"     ")).decode("ascii", "replace").split(" ") if w]
+
+
+def appdata_command(payload: bytes) -> bool | None:
+    """SETHARDWARE "APPDATA ON" / "APPDATA OFF" (per connection: this client
+    gets APP frames, docs/broadcast.md §3a) -> True / False; None for anything
+    else (_on_off)."""
+    return _on_off(payload, "APPDATA")
+
+
+def app_command(payload: bytes) -> tuple[int, bytes | None, bytes] | None:
+    """SETHARDWARE "APP [FILL] [TAG tttt] hex", "FILL [TAG tttt] hex" or "APP
+    CLEAR" (docs/broadcast.md §3a) -> (kind: APP, APP_FILL, FILL or APP_CLEAR,
+    the 2-byte ack tag or None, the bytes); None for anything else, a bad
+    word, odd or non-hex digits, or an item that is empty or too long."""
+    w = _words(payload)
+    if w == ["APP", "CLEAR"]:
+        return APP_CLEAR, None, b""
+    if not w or w[0] not in ("APP", "FILL"):
+        return None
+    kind, rest = (FILL, w[1:]) if w[0] == "FILL" else (APP, w[1:])
+    if kind == APP and rest[:1] == ["FILL"]:
+        kind, rest = APP_FILL, rest[1:]
+    tag = None
+    if rest[:1] == ["TAG"]:
+        if len(rest) < 2 or len(rest[1]) != 4:
+            return None
+        try:
+            tag = bytes.fromhex(rest[1])
+        except ValueError:
+            return None
+        rest = rest[2:]
+    if len(rest) != 1:
+        return None
+    try:
+        data = bytes.fromhex(rest[0])
+    except ValueError:
+        return None
+    if not data or len(data) > (FILL_MAX if kind == FILL else APP_MAX):
+        return None
+    return kind, tag, data
 
 
 def kiss_encode(data: bytes, port: int = 0, cmd: int = DATA) -> bytes:
@@ -152,6 +201,7 @@ class KissServer(socketserver.ThreadingTCPServer):
         self.clients, self.lock, self.on_packet, self.on_command = set(), threading.Lock(), on_packet, on_command
         self.refs = set()  # clients that sent REFS ON
         self.rxmodes = set()  # clients that sent RXMODE ON
+        self.appdata = set()  # clients that sent APPDATA ON
         self.acks, self._n_acks = {}, 0  # ACKMODE id -> (client, tag)
         super().__init__(addr, _KissHandler)
 
@@ -176,9 +226,15 @@ class KissServer(socketserver.ThreadingTCPServer):
         next, until the next call, are that burst's."""
         self._send_sub(self.rxmodes, SUB_RXMODE, f"RXMODE {mode}")
 
-    def _send_sub(self, asked: set, sub: int, text: str):
-        """A SETHARDWARE subcommand frame (port 0) to the clients in `asked`."""
-        frame = kiss_encode(bytes([sub]) + text.encode("ascii"), 0, SETHARDWARE)
+    def send_app(self, data: bytes, port: int):
+        """A heard burst's app bytes (T_APP) on its group's `port`, to the
+        clients that asked (APPDATA ON), ahead of that burst's frames."""
+        self._send_sub(self.appdata, SUB_APP, data, port)
+
+    def _send_sub(self, asked: set, sub: int, text: str | bytes, port: int = 0):
+        """A SETHARDWARE subcommand frame (port 0 unless said) to the clients in `asked`."""
+        body = text.encode("ascii") if isinstance(text, str) else text
+        frame = kiss_encode(bytes([sub]) + body, port, SETHARDWARE)
         with self.lock:
             for c in list(asked & self.clients):
                 try:
@@ -231,6 +287,19 @@ class _KissHandler(socketserver.BaseRequestHandler):
                         with srv.lock:
                             (srv.rxmodes.add if on else srv.rxmodes.discard)(self.request)
                         log.info("KISS client %s: RXMODE %s", peer, "ON" if on else "OFF")
+                    elif cmd & 0x0F == SETHARDWARE and (on := appdata_command(payload)) is not None:
+                        with srv.lock:
+                            (srv.appdata.add if on else srv.appdata.discard)(self.request)
+                        log.info("KISS client %s: APPDATA %s", peer, "ON" if on else "OFF")
+                    elif cmd & 0x0F == SETHARDWARE and (app := app_command(payload)) is not None:
+                        kind, tag, item = app
+                        ack = None
+                        if tag is not None:  # acked as an ACKMODE frame is, once it has gone
+                            with srv.lock:
+                                srv._n_acks += 1
+                                ack = srv._n_acks << 16 | int.from_bytes(tag, "big")
+                                srv.acks[ack] = (self.request, tag)
+                        srv.on_packet(cmd >> 4, item, ack, kind)
                     elif srv.on_command is not None:
                         srv.on_command(cmd & 0x0F, payload, cmd >> 4)
         except OSError:
@@ -240,6 +309,7 @@ class _KissHandler(socketserver.BaseRequestHandler):
                 srv.clients.discard(self.request)
                 srv.refs.discard(self.request)
                 srv.rxmodes.discard(self.request)
+                srv.appdata.discard(self.request)
                 srv.acks = {k: v for k, v in srv.acks.items() if v[0] is not self.request}
             log.info("KISS client %s disconnected", peer)
 

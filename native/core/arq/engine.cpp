@@ -1659,7 +1659,7 @@ void Engine::hear_burst(receiver::BurstEvent& ev, double t) {
 // once; BUSY holds it, but not past busy_limit_s of it unbroken.
 std::vector<TxBurstPtr> Engine::kiss_burst(std::int64_t k, bool busy) {
     auto& link = *cfg_.kiss;
-    if (link.queue.empty()) {
+    if (!link.has_starter()) {  // riders (app fill, fillers) wait for a burst that goes anyway
         kiss_busy_ = 0;
         kiss_deferred_ = false;
         return {};

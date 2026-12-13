@@ -6,7 +6,8 @@
 // a connected-mode AX.25 frame goes in its next hop's reported mode, anything
 // else in the port's mode. The burst layout is in the Python module's
 // docstring. monitor/ reads broadcast bursts through read_burst_control and
-// read_burst_frames.
+// read_burst_frames. App data in the control's spare room (T_APP, control-only
+// bursts, riders, room(): docs/broadcast.md section 3a, the k9ksu fork).
 #pragma once
 
 #include <cstdint>
@@ -31,6 +32,13 @@ inline constexpr int VERSION = 3;
 inline constexpr int UNREAD = -1;  // read_burst_control's first data slot for a control in a format this station doesn't read
 inline constexpr int DUP = 0x08;  // the control header's dup bit: each control codeword sent twice, RV 0 then RV 1
 inline constexpr int T_GROUP = 1, T_GROUP_FROM = 2, T_REPORTS = 3;  // control TLVs
+inline constexpr int T_APP = 4;  // control TLV: the group's app bytes in the control's spare room (docs/broadcast.md §3a)
+// queue kinds past the KISS command nibbles 0..15 (§3a): an app item that may start a burst (control-only when no
+// frame goes with it), one that only rides in a burst that goes anyway, and a data frame that only rides in the
+// slack of a burst's last data codeword. RxFrame::cmd APP: a heard burst's app bytes, ahead of its frames.
+inline constexpr int APP = 16, APP_FILL = 17, FILL = 18;
+inline constexpr std::size_t APP_MAX = 255;  // an app TLV's value: one length byte
+inline constexpr bool is_rider(int kind) { return kind == APP_FILL || kind == FILL; }
 inline constexpr std::uint8_t CMD_TAG = 0xF0;  // trailing byte CMD_TAG | cmd (0xF1..0xFF) after cobs(frame) for KISS cmd 1..15
 inline constexpr std::string_view PORT0_GROUP = "KISS 0";
 inline constexpr int N_PORTS = 16;  // KISS port numbers 0-15
@@ -68,6 +76,7 @@ struct ControlRead {
     std::string group;
     std::optional<std::string> call;   // T_GROUP_FROM's sender
     std::optional<Bytes> reports;      // T_REPORTS
+    std::optional<Bytes> app;          // T_APP (nullopt when absent or empty)
     int version = VERSION;             // the control's version (read_burst_control: above VERSION only when UNREAD)
 };
 ControlRead read_control(const std::map<int, Bytes>& tlvs);
@@ -128,7 +137,7 @@ struct Queued {
     int port;
     Bytes frame;
     std::optional<std::int64_t> ack;  // opaque to the link: back in `acks` once sent
-    int cmd = 0;                      // KISS command nibble (0..15)
+    int cmd = 0;                      // KISS command nibble (0..15), or APP, APP_FILL, FILL
 };
 
 class KissLink {
@@ -165,6 +174,24 @@ public:
 
     // A frame for `port` with KISS command nibble `cmd` (0..15); to a closed port: DROPPED.
     void enqueue(Bytes frame, int port = 0, std::optional<std::int64_t> ack = std::nullopt, int cmd = 0);
+    // An app item for the port's control (T_APP, docs/broadcast.md §3a): whole, in the control's spare
+    // room, in queue order. It may start a burst (control-only with no frame); `ride`: only in a burst that
+    // goes anyway. Throws std::invalid_argument past APP_MAX bytes.
+    void enqueue_app(Bytes item, int port = 0, std::optional<std::int64_t> ack = std::nullopt, bool ride = false);
+    // A data frame (command 0) that only rides in the slack of a burst's last data codeword.
+    void enqueue_fill(Bytes frame, int port = 0, std::optional<std::int64_t> ack = std::nullopt);
+    // Something queued that may start a burst: a frame or an APP item.
+    bool has_starter() const;
+    // Port n's queued app items and fillers dropped (SETHARDWARE "APP CLEAR"): DROPPED k. Its frames stay.
+    void clear_app(int n);
+    struct Room {
+        int ctl = 0, data = 0, block = 0;  // free app bytes, free bytes in the last data codeword, bytes per codeword
+        std::string mode;
+    };
+    // BCAST ROOM n: what the burst port n would send now has left. Throws std::invalid_argument for a closed port.
+    Room room(int n);
+    // App bytes the control codewords a burst sends anyway still hold after `body` and T_APP's own 2 bytes.
+    static int app_room(const arq::Mode& m, std::size_t body);
     std::vector<std::string> take_events();                  // the statuses since the last call
     std::vector<std::pair<int, std::int64_t>> take_acks();   // (port, ack) gone out since the last call
     // A burst finished transmitting: its acks are due. -> those (port, ack), which the engine also
@@ -210,7 +237,11 @@ private:
     void check_fits(int n, const Port& p, const std::string& mode, bool shift) const;
     void drop_where(int port, const std::function<bool(const Queued&)>& which);
     std::pair<std::string, int> route(const Port& port, ByteView frame, int cmd = 0) const;
-    std::vector<Bytes> control(const arq::Mode& m, int n, const Port& port, int sender);
+    Bytes control_body(const arq::Mode& m, int n, const Port& port, int sender);
+    std::vector<Bytes> control(const arq::Mode& m, int n, const Port& port, int sender, const Bytes& app = {});
+    struct Plan;  // what a burst on a port would carry now (kisslink.py _plan)
+    Plan plan(int n);
+    void push(Bytes frame, int port, std::optional<std::int64_t> ack, int kind);
     void learn(const Bytes& rep, const std::vector<Frame>& frames, const arq::Heard& r, arq::ModemRx& rx,
                const std::vector<bool>& ok, double now);
     Peer* peer(int h);

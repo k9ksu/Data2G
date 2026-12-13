@@ -1,5 +1,9 @@
 # Data2G
 
+> **Modified version.** This is the k9ksu fork of [Data2G](https://github.com/arodland/Data2G) by KC2G, a
+> Modified Version under the Artistic License 2.0. How it differs from the Standard Version is listed in
+> [MODIFIED.md](MODIFIED.md). The changes are offered to the upstream project.
+
 Data2G is an HF data modem designed to foster fun and experimentation in amateur radio. You get state-of-the-art speeds and error correction (up to 6400 bits per second net throughput on a good channel), a flexible programming interface (compatible with apps that expect the VARA HF TNC, but extended), and most importantly it's open-source and free to use without speed restrictions.
 
 And did I mention [it's fast](docs/speedtests/README.md)?

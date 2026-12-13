@@ -15,7 +15,8 @@
 // Data2G: plain VARA BUFFER, CLEANTXBUFFER reports host byte offsets, data
 // before CONNECTED dropped; off again when the client goes), and IGNORED's
 // settings; broadcast (docs/broadcast.md): BCAST OPEN group
-// [FROM call], BCAST CLOSE n, BCAST MODE n [AUTO] [DUP] mode, MODES. Replies OK /
+// [FROM call], BCAST CLOSE n, BCAST MODE n [AUTO] [DUP] mode, BCAST ROOM n (-> BCAST n
+// ROOM ctl= data= block= mode=, docs/broadcast.md §3a), MODES. Replies OK /
 // WRONG (MYCALL's OK followed by REGISTERED call for each call). Notifications: CONNECTED src dst bw, DISCONNECTED, PTT ON|OFF, BUSY
 // ON|OFF, BUFFER n, IAMALIVE, MODE; broadcast statuses (BCAST ...) once the
 // client has sent a BCAST command. Hand bursts (docs/arq.md §9): HAND SEND ref
@@ -36,6 +37,10 @@
 namespace data2g::host {
 
 inline constexpr std::string_view VERSION = "Data2G " DATA2G_VERSION;  // data2g.__version__ in host.py
+
+// host.py's kiss_in: a KISS client's frame, app item, filler or APP CLEAR (tnc::app_command's kinds,
+// docs/broadcast.md §3a) into the link's queue.
+void kiss_in(kisslink::KissLink& link, int port, arq::Bytes frame, std::optional<std::int64_t> ack, int cmd);
 inline constexpr double ALIVE_S = 60.0;          // IAMALIVE on the command port this often, as VARA does
 inline constexpr double BUFFER_REPEAT_S = 30.0;  // a nonzero BUFFER is repeated this often
 inline constexpr double VOLUME_MIN_DB = -60.0, VOLUME_MAX_DB = 0.0;  // TXPOWER's range: the GUI's output volume. Above 0 only clips

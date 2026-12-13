@@ -1,0 +1,29 @@
+# How this fork differs from Data2G
+
+This repository (k9ksu/Data2G) is a Modified Version of [Data2G](https://github.com/arodland/Data2G)
+by KC2G, distributed under the Artistic License 2.0 (`LICENSE`, `LICENSE_exception`). Section 4 of that
+license asks a Modified Version to document how it differs from the Standard Version. This file does.
+The changes are made available to the Copyright Holder, under the Original License, as a pull request
+to the upstream project (section 4(a)).
+
+Base: Data2G v1.0.0-beta3 (`5bd22dd`).
+
+## App data in the control (2026-12)
+
+Spec: [docs/broadcast.md section 3a](docs/broadcast.md#3a-app-data-in-the-control-k9ksu-fork).
+
+- **On air:** a new ignorable control TLV, type 4 (`T_APP`), carries an application's bytes in the
+  spare room of a broadcast burst's control codewords. A burst that carries only app bytes goes as the
+  control alone, with no data codewords. No protocol or format version changes: a Standard Version
+  station reads these bursts as before (the group, the sender, `HEARD`, no frames) and skips the TLV.
+- **Host, command port:** `BCAST ROOM n` (new).
+- **Host, KISS port (SetHardware text):** `APP [FILL] [TAG tttt] hex`, `FILL [TAG tttt] hex`,
+  `APP CLEAR`, `APPDATA ON|OFF` (new). Host to app: SetHardware subcommand `0x13` (APP), new.
+- **Code:** `data2g/kisslink.py`, `data2g/tnc.py`, `data2g/host.py`, `data2g/arq/engine.py` (a queue
+  of riders alone doesn't contend for the channel), and their native counterparts in
+  `native/core/kisslink`, `native/core/tnc`, `native/core/host`, `native/core/arq/engine.cpp`,
+  `native/app/tcp_servers.*`, `native/app/station.cpp` and `native/bindings/`.
+- **Executables:** the same names as the Standard Version's (`data2g-host`, `data2g-gui`); nothing
+  is added or removed.
+
+Nothing else differs.

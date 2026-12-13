@@ -24,6 +24,14 @@ slot the data starts at (data_start_mask). A
 failed codeword loses only the frames it touches: the next zero byte in a
 good codeword starts a frame. No resends: AX.25 retries at layer 2.
 
+App data (docs/broadcast.md section 3a; the k9ksu fork). T_APP carries the
+group's app bytes in the control's spare room, never adding a codeword:
+app items (enqueue_app) may start a burst, which with no frame of its port
+queued goes as the control alone; riders (enqueue_app ride=True, and data
+fillers, enqueue_fill) only ride in a burst that goes anyway, fillers in its
+last data codeword's slack. room() is BCAST ROOM. Heard app bytes come out
+of on_burst as (port, bytes, APP), ahead of the burst's frames.
+
 A later format. A control in a later version, or with a critical TLV this
 station doesn't know, still says whose it is: every version keeps the header
 byte, the TLV framing, the group TLVs and codeword 0's mask (docs/broadcast.md
@@ -80,6 +88,13 @@ VERSION = 3
 UNREAD = -1  # read_burst_control's first data slot for a control in a format this station doesn't read
 DUP = 0x08  # the control header's dup bit: each control codeword sent twice, RV 0 then RV 1
 T_GROUP, T_GROUP_FROM, T_REPORTS = 1, 2, 3  # control TLVs (docs/broadcast.md §3)
+T_APP = 4  # control TLV: the group's application bytes, in the control's spare room (docs/broadcast.md §3a; ignorable)
+# queue kinds past the KISS command nibbles 0..15 (docs/broadcast.md §3a): an app item for the control (APP: may
+# start a burst, control-only when no frame goes with it), one that only rides in a burst that goes anyway
+# (APP_FILL), and a data frame that only rides in the slack of a burst's last data codeword (FILL)
+APP, APP_FILL, FILL = 16, 17, 18
+RIDERS = (APP_FILL, FILL)  # never start a burst, never add a codeword
+APP_MAX = 255  # an app TLV's value: one length byte
 CMD_TAG = 0xF0  # trailing byte CMD_TAG | cmd (0xF1..0xFF) after cobs(frame) for KISS command nibble 1..15
 PORT0_GROUP = "KISS 0"
 N_PORTS = 16  # KISS port numbers 0-15
@@ -216,9 +231,9 @@ def addressee(c0: bytes) -> tuple[str, str | None] | None:
     return None if any(b[i:]) else (group, call)
 
 
-def read_control(tlvs: dict) -> tuple[str, str | None, bytes | None]:
-    """Control TLVs -> (group, sender's call or None, reports or None);
-    ValueError if malformed."""
+def read_control(tlvs: dict) -> tuple[str, str | None, bytes | None, bytes | None]:
+    """Control TLVs -> (group, sender's call or None, reports or None, app
+    bytes or None: T_APP, docs/broadcast.md §3a); ValueError if malformed."""
     group, call = PORT0_GROUP, None
     if T_GROUP_FROM in tlvs:
         if len(tlvs[T_GROUP_FROM]) != 15:
@@ -231,7 +246,7 @@ def read_control(tlvs: dict) -> tuple[str, str | None, bytes | None]:
     rep = tlvs.get(T_REPORTS)
     if rep is not None and (len(rep) < 2 or (len(rep) - 2) % 3):
         raise ValueError("T_REPORTS length")
-    return group, call, rep
+    return group, call, rep, tlvs.get(T_APP) or None
 
 
 SETHARDWARE = 6  # KISS command
@@ -522,12 +537,31 @@ class KissLink:
         has gone. To a closed port: DROPPED."""
         if not 0 <= cmd <= 0x0F:
             raise ValueError(f"KISS command {cmd}: must be 0..15")
+        self._push(frame, port, ack, cmd)
+
+    def enqueue_app(self, item: bytes, port: int = 0, ack=None, ride: bool = False):
+        """An app item for `port`'s control (T_APP, docs/broadcast.md §3a): it
+        goes whole in a burst's spare control room, in queue order. It may start
+        a burst, control-only when no frame goes with it; with `ride`, it only
+        rides in a burst that goes anyway. `ack` as enqueue's. ValueError past
+        APP_MAX bytes. To a closed port: DROPPED."""
+        if len(item) > APP_MAX:
+            raise ValueError(f"a {len(item)}-byte app item: at most {APP_MAX}")
+        self._push(item, port, ack, APP_FILL if ride else APP)
+
+    def enqueue_fill(self, frame: bytes, port: int = 0, ack=None):
+        """A data frame (command 0) for `port` that only rides in the slack of
+        the last data codeword of a burst that goes anyway, never adding a
+        codeword (docs/broadcast.md §3a). `ack` as enqueue's."""
+        self._push(frame, port, ack, FILL)
+
+    def _push(self, frame: bytes, port: int, ack, kind: int):
         if port not in self.ports:
             self.events.append(f"BCAST {port} DROPPED 1")
             return
         if not frame:
             return  # nothing to send (and an empty frame reads as padding: unpack_frames)
-        self.queue.append((port, frame, ack, cmd))
+        self.queue.append((port, frame, ack, kind))
 
     def take_events(self) -> list[str]:
         """The statuses since the last call, oldest first."""
@@ -572,9 +606,19 @@ class KissLink:
             return _tlv(T_GROUP_FROM, pack_pair(p.group, p.from_call))
         return b"" if n == 0 else _tlv(T_GROUP, F.pack_call(p.group))
 
-    def _control(self, spec, n: int, port: Port, sender: int) -> list[bytes]:
-        """Control codeword payloads: header, the group, and on a shifting
-        port as many fresh reports as fit."""
+    def has_starter(self) -> bool:
+        """Something queued that may start a burst: a frame or an APP item.
+        Riders (APP_FILL, FILL) wait for a burst that goes anyway."""
+        return any(q[3] not in RIDERS for q in self.queue)
+
+    def clear_app(self, n: int):
+        """Drop port n's queued app items and fillers (SETHARDWARE "APP CLEAR"):
+        DROPPED k. Its frames stay."""
+        self._drop(lambda q: q[0] == n and q[3] in (APP, APP_FILL, FILL), n)
+
+    def _control_body(self, spec, n: int, port: Port, sender: int) -> bytes:
+        """The control's TLVs but the app's: the group, and on a shifting port
+        as many fresh reports as fit."""
         pb, n_max = ctl_payload_bytes(spec), min(F.MAX_CTL, max_ctl(spec))
         body = self._group_tlv(n, port)
         if port.auto:
@@ -587,7 +631,27 @@ class KissLink:
                 rec, hint, _ = p.shifter.recommend(G.StationView(cap=self.cap))  # no session: an idle one
                 rep += struct.pack(">HB", h, (rec << 2) | hint)
             body += _tlv(T_REPORTS, rep)
+        return body
+
+    @staticmethod
+    def app_room(spec, body: bytes) -> int:
+        """App bytes the control codewords a burst sends anyway still hold, after
+        the header, `body` and the T_APP TLV's own 2 bytes (0: none)."""
+        pb = ctl_payload_bytes(spec)
         n_ctl = max(1, -(-(1 + len(body)) // pb))
+        return max(0, min(APP_MAX, n_ctl * pb - 1 - len(body) - 2))
+
+    def _control(self, spec, n: int, port: Port, sender: int, app: bytes = b"") -> list[bytes]:
+        """Control codeword payloads: header, the group, on a shifting port as
+        many fresh reports as fit, then `app` (T_APP) in the room left, which
+        never adds a codeword (app_room)."""
+        pb = ctl_payload_bytes(spec)
+        body = self._control_body(spec, n, port, sender)
+        n_ctl = max(1, -(-(1 + len(body)) // pb))
+        if app:
+            if len(app) > self.app_room(spec, body):
+                raise ValueError("app bytes past the control's room")
+            body += _tlv(T_APP, app)
         stream = bytes([VERSION << 4 | (DUP if port.dup else 0) | (n_ctl - 1)]) + body
         stream += bytes(n_ctl * pb - len(stream))
         return [stream[i * pb:(i + 1) * pb] for i in range(n_ctl)]
@@ -603,49 +667,111 @@ class KissLink:
             self._inflight = (out[-1], acks)
         return out
 
-    def next_burst(self) -> TxBurst | None:
-        """The next burst to send: the first queued frame's port and mode,
-        with every queued frame of that port that goes in the same mode, in
-        queue order, as many as fit. None: nothing queued."""
-        if not self.queue:
-            return None
-        n, first, _, first_cmd = self.queue[0]
+    def _plan(self, n: int) -> dict:
+        """What a burst on port n would carry now, the queue left as it is:
+        its mode, size-class hint, sender, control body, app items, frames
+        (fillers last) and their room (docs/broadcast.md §3a). The lead is the
+        port's first queued frame; with none, the burst is control-only, in the
+        port's mode. `frames` empty with a lead: the lead never fits this mode."""
         port = self.ports[n]
-        mode, hint = self._route(port, first, first_cmd)
+        lead = next((q for q in self.queue if q[0] == n and q[3] <= 0x0F), None)
+        mode, hint = self._route(port, lead[1], lead[3]) if lead is not None else (port.mode, len(G.SIZE_S) - 1)
         spec = MODES[mode]
         sender = 0
-        if port.auto and first_cmd == 0 and (ax := parse_ax25(first)) is not None:
+        if lead is not None and port.auto and lead[3] == 0 and (ax := parse_ax25(lead[1])) is not None:
             sender = station_hash(ax.sender)
-            self.me.add(sender)
-        ctl = self._control(spec, n, port, sender)
-        start = (1 + port.dup) * len(ctl)  # control slots: the first data slot
+        body = self._control_body(spec, n, port, sender)
+        app_room = self.app_room(spec, body)
+        apps, used = [], 0
+        for kind in (APP, APP_FILL):  # items that may start a burst first: a rider never crowds one out
+            for q in self.queue:
+                if q[0] == n and q[3] == kind and used + len(q[1]) <= app_room:
+                    apps.append(q)
+                    used += len(q[1])
+        ids = {id(q) for q in apps}
+        apps = [q for q in self.queue if id(q) in ids]  # in queue order on air
+        plan = dict(port=port, lead=lead, mode=mode, hint=hint, spec=spec, sender=sender, body=body,
+                    apps=apps, app_room=app_room, app_used=used, frames=[], size=0, data_room=0)
+        if lead is None:
+            return plan
+        n_ctl = max(1, -(-(1 + len(body)) // ctl_payload_bytes(spec)))  # app bytes never add one (app_room)
+        start = (1 + port.dup) * n_ctl  # control slots: the first data slot
         seconds = G.SIZE_S[hint] if mode != port.mode else BROADCAST_S
         pb = codes.payload_bytes(spec)
         # the size class is a preference: a burst grows to carry its first frame
         # (a 256-byte PACLEN I frame outgrew a 12 s qpsk-r1/5 burst), up to what
         # its header can say
         limit = start + cpm.MAX_DATA if is_cpm(spec) else max_codewords(spec.sync_band)
-        need = start + -(-len(_framed(first, 0, pb, first_cmd)) // pb)
+        need = start + -(-len(_framed(lead[1], 0, pb, lead[3])) // pb)
         n_max = min(limit, max(G.slots_for(spec, seconds), need))
         room = (n_max - start) * pb
-        taken, rest, size = [], [], 0
+        frames, size = [], 0
         for q in self.queue:
-            k = len(_framed(q[1], size, pb, q[3]))
-            if q[0] == n and self._route(port, q[1], q[3])[0] == mode and size + k <= room:
-                taken.append(q)
-                size += k
-            else:
-                rest.append(q)
-        if not taken:  # the first frame alone doesn't fit: it never will in this mode
-            log.error("%d-byte frame dropped: a %s burst carries at most %d", len(first), mode, room - (4 if first_cmd else 3))
-            self.queue = self.queue[1:]
+            if q[0] == n and q[3] <= 0x0F and self._route(port, q[1], q[3])[0] == mode:
+                k = len(_framed(q[1], size, pb, q[3]))
+                if size + k <= room:
+                    frames.append(q)
+                    size += k
+        if frames:  # fillers: only in the last data codeword's slack, never another codeword
+            slack = -(-size // pb) * pb
+            for q in self.queue:
+                if q[0] == n and q[3] == FILL:
+                    k = len(_framed(q[1], size, pb))
+                    if size + k <= slack:
+                        frames.append(q)
+                        size += k
+            plan["data_room"] = slack - size
+        plan.update(frames=frames, size=size, pb=pb, room=room)
+        return plan
+
+    def room(self, n: int) -> tuple[int, int, int, str]:
+        """BCAST ROOM n: (free app bytes in the control, free bytes in the last
+        data codeword, bytes per codeword, mode) of the burst port n would send
+        now, what is queued for it counted. ValueError if the port is closed."""
+        if n not in self.ports:
+            raise ValueError(f"port {n} is not open")
+        p = self._plan(n)
+        free = p["app_room"] - p["app_used"]
+        return free, p["data_room"], codes.payload_bytes(p["spec"]), p["mode"]
+
+    def next_burst(self) -> TxBurst | None:
+        """The next burst to send: the first queued frame's or APP item's port;
+        the mode of that port's first frame (the port's mode for a control-only
+        burst); every queued frame of that port that goes in the same mode, in
+        queue order, as many as fit; its app items in the control's spare room
+        and its fillers in the last data codeword's slack (docs/broadcast.md
+        §3a). None: nothing queued that may start a burst."""
+        first = next((q for q in self.queue if q[3] not in RIDERS), None)
+        if first is None:
+            return None
+        n = first[0]
+        p = self._plan(n)
+        port, mode, spec = p["port"], p["mode"], p["spec"]
+        if p["lead"] is not None and not p["frames"]:  # the first frame alone doesn't fit: it never will in this mode
+            lead = p["lead"]
+            log.error("%d-byte frame dropped: a %s burst carries at most %d", len(lead[1]), mode,
+                      p["room"] - (4 if lead[3] else 3))
+            self.queue.remove(lead)
             self.events.append(f"BCAST {n} DROPPED 1")
             return self.next_burst()
-        self.queue = rest
-        data = pack_frames([q[1] for q in taken], pb, [q[3] for q in taken])
+        if p["lead"] is None and not any(q[3] == APP for q in p["apps"]):  # an APP item bigger than the room
+            log.error("%d-byte app item dropped: a %s control holds at most %d", len(first[1]), mode, p["app_room"])
+            self.queue.remove(first)
+            self.events.append(f"BCAST {n} DROPPED 1")
+            return self.next_burst()
+        if p["sender"]:
+            self.me.add(p["sender"])
+        ids = {id(q) for q in p["apps"] + p["frames"]}
+        taken = [q for q in self.queue if id(q) in ids]  # in queue order: their acks come so
+        self.queue = [q for q in self.queue if id(q) not in ids]
+        ctl = self._control(spec, n, port, p["sender"], b"".join(q[1] for q in p["apps"]))
+        start = (1 + port.dup) * len(ctl)
+        data = []
+        if p["frames"]:
+            data = pack_frames([q[1] for q in p["frames"]], p["pb"], [q[3] if q[3] <= 0x0F else 0 for q in p["frames"]])
         key = port.key
-        slots = [Slot(ctl_mask(0, i, key), rv, p) for i, p in enumerate(ctl) for rv in range(1 + port.dup)]
-        slots += [Slot(data_start_mask(start + j, start, key), 0, p) for j, p in enumerate(data)]
+        slots = [Slot(ctl_mask(0, i, key), rv, c) for i, c in enumerate(ctl) for rv in range(1 + port.dup)]
+        slots += [Slot(data_start_mask(start + j, start, key), 0, c) for j, c in enumerate(data)]
         self.n_sent += 1
         burst = TxBurst(mode, slots, self.n_sent, self.cap)
         self._inflight = (burst, [(n, q[2]) for q in taken if q[2] is not None])
@@ -667,8 +793,8 @@ class KissLink:
     @staticmethod
     def _unread(rx, c0: bytes, f: int):
         """Codeword 0 of a control in a format this station doesn't read (a later version, or an unknown
-        critical TLV), checked under the key of the group it names -> (group, sender's call, None, UNREAD,
-        its version), or None. A later format's data would otherwise be probed as a lost control's (find_data: CPM)."""
+        critical TLV), checked under the key of the group it names -> (group, sender's call, None, None,
+        UNREAD, its version), or None. A later format's data would otherwise be probed as a lost control's (find_data: CPM)."""
         who = addressee(c0)
         if who is None:
             return None
@@ -676,13 +802,13 @@ class KissLink:
         p = rx.decode(0, mask, 0, None)
         if p is None and f == 2:
             p = rx.decode_pair(0, mask)
-        return (*who, None, UNREAD, c0[0] >> 4) if p == c0 else None
+        return (*who, None, None, UNREAD, c0[0] >> 4) if p == c0 else None
 
     @staticmethod
     def read_burst_control(rx, n_cw: int):
         """The burst's control, checked under the key of the group it names
-        -> (group, sender's call, reports, the first data slot, the control's
-        version), or None. The first data slot is UNREAD for a control in a
+        -> (group, sender's call, reports, app bytes, the first data slot,
+        the control's version), or None. The first data slot is UNREAD for a control in a
         format this station doesn't read (_unread): the burst is that group's,
         and nothing more."""
         for c0, paired in KissLink._control_reads(rx):
@@ -726,12 +852,13 @@ class KissLink:
                 try:
                     whole = read_control(parse_tlvs(c0[1:], partial=True))
                 except ValueError:
-                    whole = (None, None, None)
-                return group, whole[1] if whole[0] == group else None, None, f * n_ctl, VERSION
+                    whole = (None, None, None, None)
+                ok0 = whole[0] == group  # the app bytes too, when they lie whole in codeword 0
+                return group, whole[1] if ok0 else None, None, whole[3] if ok0 else None, f * n_ctl, VERSION
             try:
                 return (*read_control(parse_tlvs(b"".join(ctl)[1:])), f * n_ctl, VERSION)
             except UnknownCritical:  # in a codeword the guess had wrong: codeword 0 passed, so the group's
-                return (group, None, None, UNREAD, VERSION)
+                return (group, None, None, None, UNREAD, VERSION)
             except ValueError as e:
                 log.warning("RX malformed broadcast control (%s): dropped", e)
                 return None
@@ -787,7 +914,7 @@ class KissLink:
         now = self.clock()
         ctl = self.read_burst_control(rx, r["n_cw"])
         if ctl is not None:
-            group, call, rep, start, version = ctl
+            group, call, rep, app, start, version = ctl
             if start == UNREAD:  # a later format: nothing of it is this station's to read, its data least of all
                 log.info("RX broadcast burst for %s%s in a format this station doesn't read: skipped",
                          group.strip(), f" from {call}" if call else "")
@@ -806,7 +933,9 @@ class KissLink:
                 self.events.append(f"BCAST {i} HEARD" + (f" {call}" if call else "") + snr)
                 if lost:
                     self.events.append(f"BCAST {i} LOST {lost}")
-            return [(i, f, cmd) for i in ports for f, cmd in frames]
+            # the app bytes first (cmd APP: the host's APP frame, docs/broadcast.md §3a), then the frames
+            got = ([(app, APP)] if app else []) + frames
+            return [(i, f, cmd) for i in ports for f, cmd in got]
         # control lost: a data slot passing under an open port's key says the
         # burst is that group's, and its mask where the data starts (docs/broadcast.md §2).
         # OFDM: a slot 0 that decoded (alone or paired) but wasn't a broadcast

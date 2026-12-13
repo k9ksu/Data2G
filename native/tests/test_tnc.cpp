@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <string>
+#include <vector>
 
 #include "check.hpp"
 #include "tnc/tnc.hpp"
@@ -33,6 +34,23 @@ int main() {
     check::equal(static_cast<int>(got.size()), 3, "kiss frames");
     for (std::size_t i = 0; i < got.size(); ++i)
         check::is_true(got[i].first == 0x30 && got[i].second == frames[i], "kiss frame " + std::to_string(i));
+
+    check::current_step = "app_command";  // docs/broadcast.md section 3a; tnc.py's app_command, case for case
+    auto app = [](const std::string& s) {
+        return tnc::app_command(std::span(reinterpret_cast<const std::uint8_t*>(s.data()), s.size()));
+    };
+    check::is_true(app("APP 0102") == tnc::AppCommand{tnc::KISS_APP, std::nullopt, {1, 2}}, "APP");
+    check::is_true(app("app fill tag 00ff 0a\r\n") == tnc::AppCommand{tnc::KISS_APP_FILL, tnc::Bytes{0, 0xFF}, {0x0A}}, "APP FILL TAG");
+    check::is_true(app("FILL TAG ABCD 7e7e") == tnc::AppCommand{tnc::KISS_FILL, tnc::Bytes{0xAB, 0xCD}, {0x7E, 0x7E}}, "FILL TAG");
+    check::is_true(app("APP CLEAR") == tnc::AppCommand{tnc::KISS_APP_CLEAR, std::nullopt, {}}, "APP CLEAR");
+    for (const std::string& bad : std::vector<std::string>{"APP", "APP 123", "APP zz", "APP TAG 12 00", "APP 00 00", "MODE n10-qpsk-r1/2", "APPX 00",
+                                  "APP " + std::string(512, '0') + "00", "FILL " + std::string(514, '0')})
+        check::is_true(!app(bad), "bad: " + bad.substr(0, 20));
+    check::is_true(app("FILL " + std::string(512, '0')).has_value(), "a 256-byte filler");
+    const std::string on = "APPDATA ON", off = "APPDATA OFF";
+    check::is_true(tnc::appdata_command(std::span(reinterpret_cast<const std::uint8_t*>(on.data()), on.size())) == true &&
+                   tnc::appdata_command(std::span(reinterpret_cast<const std::uint8_t*>(off.data()), off.size())) == false,
+                   "APPDATA");
 
     return check::report("test_tnc");
 }

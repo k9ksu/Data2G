@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from data2g import audio, host
 
@@ -253,3 +254,46 @@ def test_cwid_sets_the_cw_id_with_data2g_on():
         h.command(line)
     assert h.out_cmd[2:] == ["OK", "WRONG", "WRONG", "WRONG", "OK"]
     assert (e.cw_id, e.cw_wpm) == ("add", 25.0)
+
+
+def test_app_items_room_and_acks_over_tcp(tmp_path):
+    """docs/broadcast.md section 3a over the real sockets: BCAST ROOM, an APP item with a TAG on the KISS port
+    (acked once its control-only burst has gone), and WRONG for a closed port's room."""
+    from data2g import tnc
+
+    a = SimpleNamespace(mycall="W1AW", host="127.0.0.1", command_port=18350, sample_rate=48000, output_volume=0.0,
+                        rigctld_host="localhost", rigctld_port=0, ptt_on_delay_ms=100, ptt_off_delay_ms=0, tx_lead_ms=100,
+                        min_header_score=0.0, record_dir=tmp_path, input_device=None, output_device=None,
+                        buffer_credit=-1, kiss_port=18360, kiss_address="127.0.0.1",
+                        kiss_bw=500, broadcast_mode=None, kiss_busy_limit=60.0, stats_interval=60.0)
+    stop = threading.Event()
+    th = threading.Thread(target=host.serve, args=(a, FakePA(), stop), daemon=True)
+    th.start()
+    c, k = _connect(18350), _connect(18360)
+
+    def lines(n):
+        got, deadline = b"", time.time() + 20
+        while got.count(b"\r") < n and time.time() < deadline:
+            got += c.recv(4096)
+        return got.split(b"\r")[:n]
+
+    try:
+        c.sendall(b"BCAST OPEN RFCHAT FROM K9KSU\r")
+        assert lines(1) == [b"BCAST PORT 1"]
+        c.sendall(b"BCAST MODE 1 n10-qpsk-r1/2\rBCAST ROOM 1\rBCAST ROOM 7\r")
+        assert lines(3) == [b"OK", b"BCAST 1 ROOM ctl=40 data=0 block=60 mode=n10-qpsk-r1/2", b"WRONG"]
+        k.sendall(tnc.kiss_encode(b"APPDATA ON", 0, tnc.SETHARDWARE) + tnc.kiss_encode(b"APP TAG 1234 c0ffee", 1, tnc.SETHARDWARE))
+        dec, frames, deadline = tnc.KissDecoder(), [], time.time() + 40
+        k.settimeout(1.0)
+        while not frames and time.time() < deadline:
+            try:
+                frames += dec.feed(k.recv(4096))
+            except socket.timeout:
+                pass
+        assert frames == [(1 << 4 | tnc.ACKMODE, b"\x12\x34")]
+    finally:
+        stop.set()
+        th.join(timeout=20)
+        c.close()
+        k.close()
+

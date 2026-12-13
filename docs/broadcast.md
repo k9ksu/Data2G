@@ -135,6 +135,7 @@ and reads any codeword. A mask only decides whose CRC check passes.
   | group (1) | packed group, 8 B | every burst except port 0's (absent means "KISS 0", and its key) |
   | group+from (2) | group and sender, 15 B (120 bits packed together) | in place of group, when the port asks for it |
   | reports (3) | sender hash (2 B), then per station [hash 2 B][mode code << 2 \| size hint] | a port with rate shifting on (§4) |
+  | app (4) | the group's application bytes, opaque to Data2G (§3a) | when the port's app has queued app items that fit |
 
   - group+from on CPM: 1 + 2 + 15 = 18 B, which fits 20 B. Separate group and from TLVs
     would be 1 + 10 + 10 = 21 B, which doesn't fit.
@@ -181,6 +182,49 @@ and reads any codeword. A mask only decides whose CRC check passes.
   control codewords, sent twice, and a 256-byte frame (including a non-zero command
   tag) framed as a burst's first (8 + ⌈261 / bytes per codeword⌉). CPM's 8 data
   codewords hold 304-464 B whatever the control.
+
+## 3a. App data in the control (k9ksu fork)
+
+Status: added in the k9ksu/Data2G fork, 2026-12; offered upstream. Implemented in
+`data2g/kisslink.py` (`T_APP`, `KissLink.enqueue_app`, `enqueue_fill`, `room`), `data2g/tnc.py`
+(`app_command`, `appdata_command`) and `data2g/host.py` (`BCAST ROOM`, `kiss_in`); native the same
+names.
+
+TLDR: a burst's control codewords are whole codewords in the burst's mode, and the header and group
+use only part of them (18 of 60 bytes on `n10-qpsk-r1/2` with group+from). An app may put its own
+bytes in that spare room, in an ignorable TLV, and a burst that carries nothing else goes as the
+control alone: about 1.44 s less air on n10, where a short line took a control and one data codeword.
+Stations without this read the burst as before: the group, the sender, and no frames.
+
+- **On air:** TLV type 4 (`T_APP`), after the group (and reports) TLVs, in the control codewords the
+  burst sends anyway. It never adds a control codeword. Its value is the concatenation of the app
+  items that fit, in queue order, each whole; Data2G doesn't delimit them, so an app makes its items
+  self-delimiting. At most 255 bytes. No version change: type 4 is ignorable, so a 1.0 receiver steps
+  over it by its length (§3), and a control-only burst (no data codewords) is a burst whose data is
+  empty: `HEARD`, no frames.
+- **Room:** the control's codewords x bytes per codeword, less the header, the group TLV, the
+  reports, and T_APP's own 2 bytes. With group+from: 3 B on `n10-qpsk-r1/5`, 20 on `n10-qpsk-r1/3`,
+  40 on `n10-qpsk-r1/2`, 101 on `n10-16qam-r1/2`, 164 on `n10-16qam-r3/4`; none on CPM, whose 20 B
+  control group+from already fills.
+- **App items** (`APP`): queued per port; they may start a burst. A burst's port is that of the
+  first queued frame or APP item; it takes every app item of that port that fits, APP items before
+  riders, in queue order. With no frame of that port queued, it goes as the control alone, in the
+  port's mode, under DUP doubled as any control. An APP item bigger than the port's mode's room can
+  never go and is dropped (`DROPPED 1`).
+- **Riders** never start a burst and never add a codeword; they wait for a burst that goes anyway:
+  - `APP FILL`: an app item that rides only in spare control room.
+  - `FILL`: a data frame (command 0) that rides only in the slack of the burst's last data
+    codeword, after the burst's frames. A receiver gets it as an ordinary frame.
+- **Late binding:** a burst is built at the moment it may go (after BUSY and p-persistence), from
+  what is queued then. An app that hands items over as soon as it has them gets them into the next
+  burst without asking when that is; `APP CLEAR` takes back what hasn't gone.
+- **Receiving:** the app bytes are read from a control that checks (codeword 0 alone, when a later
+  control codeword was lost and the TLV lies whole in codeword 0). They go to the group's ports'
+  clients that asked (`APPDATA ON`) ahead of the burst's frames, even when every data codeword was
+  lost. A burst whose control was lost has none.
+- **Mixed groups:** a station without this sees nothing of what rides only in the control. An app
+  that needs every station to see an item sends it as a frame, or uses control-only bursts only
+  while every station it hears is known to read them.
 
 ## 4. Modes and channel access
 
@@ -230,6 +274,7 @@ One integrated server: the command, data and KISS ports always run (the `--vara`
 | `BCAST MODE n mode` | OK / WRONG | that port's transmit mode for later frames, within the KISS cap; any time between frames, never filters decoding. Rate shifting off (the default) |
 | `BCAST MODE n AUTO mode` | OK / WRONG | rate shifting on for that port, `mode` the fallback (§4) |
 | `BCAST MODE n [AUTO] DUP mode` | OK / WRONG | as above, with each control codeword sent twice (§3). Flags in either order, each once; a `BCAST MODE` without DUP turns it off |
+| `BCAST ROOM n` | `BCAST n ROOM ctl=c data=d block=b mode=m` / WRONG | the burst port n would send now (§3a): c free app bytes in its control, d free bytes in its last data codeword (0 with no frame queued), b bytes per codeword, m its mode. WRONG for a port not open, and on a host without §3a |
 | `MODES` | one `MODE ...` line per mode, then `CHANNELS c...` and one `THRESHOLD name dB...` per mode (same order), then OK | MODE: name, bandwidth Hz, bytes per codeword, max codewords a receiver takes, airtime at 1 and at max codewords. CHANNELS: the threshold columns (awgn mpg mpp mpd). THRESHOLD: 10% codeword failure SNR per channel, as in `codes_data/mode_thresholds.json`, `-` where never reached |
 
 Statuses go to the command client once it has sent a BCAST command, port 0's and
@@ -290,10 +335,25 @@ SetHardware (command `0x06`). The payload's first byte says which kind it is:
 | `0x20-0x7E` | app to host | ASCII text, a command line: `MODE ...`, `REFS ON` / `REFS OFF` and `RXMODE ON` / `RXMODE OFF`, below. Never assigned as a subcommand, so another TNC's text dialect is logged and ignored |
 | `0x11` REF | host to app | a heard burst's Hand reference: the ASCII text `REF id end offset snr` follows, below |
 | `0x12` RXMODE | host to app | the mode of the burst whose frames follow: the ASCII text `RXMODE mode` follows, below |
-| the rest | | unassigned. A new binary subcommand takes the next free byte from `0x13` up, and a row here |
+| `0x13` APP | host to app | a heard burst's app bytes (§3a), raw, on the group's port (the high nibble), to clients that sent `APPDATA ON` |
+| the rest | | unassigned. A new binary subcommand takes the next free byte from `0x14` up, and a row here |
 
 The host logs and ignores a SetHardware frame it doesn't know. Host-to-app subcommands go
 only to clients that asked for them, so a client that never asks sees none.
+
+App data (§3a) on the KISS port, all SetHardware text on the group's port, read as `REFS ON` is
+(case-insensitive, split on NUL, HT, LF, CR and space; a bad one is logged and ignored):
+
+- `APP [FILL] [TAG tttt] hex`: an app item, 1-255 bytes as hex digits; FILL makes it a rider.
+- `FILL [TAG tttt] hex`: a data filler, 1-256 bytes.
+- `TAG tttt` (4 hex digits): an ACKMODE ack (`0x0C`, the port, the 2-byte tag) when the burst
+  carrying it has gone, as for an ACKMODE frame.
+- `APP CLEAR`: the port's queued app items and fillers are dropped (`BCAST n DROPPED k`); its
+  frames stay.
+- `APPDATA ON` / `APPDATA OFF` (any port, per connection): APP frames (`0x13`) for this client.
+  An RXMODE frame comes ahead of a burst that has app bytes for the client, as for frames.
+
+As hex, `APP 0102` on port 1: `C0 16 41 50 50 20 30 31 30 32 C0`; heard: `C0 16 13 01 02 C0`.
 
 A KISS client can set its port's mode itself, e.g. as a TNC init command: KISS
 SetHardware (command `0x06`, the port in the high nibble) with the ASCII text `MODE
