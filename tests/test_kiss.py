@@ -689,7 +689,7 @@ def test_an_unknown_ignorable_tlv_is_stepped_over():
     another burst's here (the data's masks are not this group's), so the burst is heard and its data lost."""
     b = KissLink(cap=2)
     n = b.open("CHAT")
-    _, got = heard(future_burst("qpsk-r1/2", version=3, tlv=4), b, seed=3)
+    _, got = heard(future_burst("qpsk-r1/2", version=3, tlv=77), b, seed=3)  # 127 is T_APP (§3a)
     assert got == [] and b.events[0].startswith(f"BCAST {n} HEARD")
 
 
@@ -741,3 +741,118 @@ def test_a_later_formats_data_is_never_decoded():
         b = KissLink(cap=2)
         b.open("CHAT"), b.open("OTHER")
         assert b.on_burst(r, rx) == [] and set(slots) <= {0}, (mode, slots)
+
+
+# --- app data in the control (docs/broadcast.md section 3a) ---
+
+from data2g.kisslink import APP, T_APP  # noqa: E402
+
+
+def test_app_bytes_ride_the_control_without_a_codeword_more():
+    """An app item goes in the control's spare room: the burst has the codewords the frame alone takes, and a
+    receiver gets the app bytes (cmd APP) ahead of the frames, on the group's port."""
+    a, b = KissLink(cap=0), KissLink(cap=0)
+    na, nb = a.open("RFCHAT", from_call="K9KSU"), b.open("RFCHAT")
+    a.set_mode(na, "n10-qpsk-r1/2")
+    a.enqueue(b"~P K9KSU 1Z hello", na)
+    plain = len(a.next_burst().slots)
+    a.enqueue(b"~P K9KSU 1Z hello", na)
+    a.enqueue_app(b"\x41\x01\x02", na)
+    burst, got = over_air(a, b, seed=80)
+    assert plain == 2 and len(burst.slots) == 2  # one control, one data: as without the app bytes
+    assert got == [(nb, b"\x41\x01\x02", APP), (nb, b"~P K9KSU 1Z hello", 0)]
+    assert heard_snr(b.events, nb, "K9KSU")
+
+
+def test_app_bytes_alone_go_control_only():
+    """Nothing but app items: a burst of the control alone, which still names its sender."""
+    for mode, dup in (("n10-qpsk-r1/2", False), ("n10-qpsk-r1/2", True), ("n10-16qam-r3/4", False)):
+        a, b = KissLink(cap=0), KissLink(cap=0)
+        na, nb = a.open("RFCHAT", from_call="K9KSU"), b.open("RFCHAT")
+        a.set_mode(na, mode, dup=dup)
+        a.enqueue_app(b"R" * 20, na)
+        burst, got = over_air(a, b, seed=81)
+        assert len(burst.slots) == 1 + dup, mode
+        assert got == [(nb, b"R" * 20, APP)] and heard_snr(b.events, nb, "K9KSU"), (mode, got, b.events)
+
+
+def test_a_receiver_without_t_app_reads_the_burst_as_before():
+    """What every station keeps (section 3): the control-only burst is the group's, T_APP stepped over."""
+    from data2g import kisslink as K
+
+    a = KissLink(cap=0)
+    na = a.open("RFCHAT", from_call="K9KSU")
+    a.set_mode(na, "n10-qpsk-r1/2")
+    a.enqueue_app(b"\x01\x02\x03", na)
+    c0 = a.next_burst().slots[0].payload
+    assert K.addressee(c0) == ("RFCHAT", "K9KSU")
+    tlvs = K.parse_tlvs(c0[1:])
+    assert set(tlvs) == {K.T_GROUP_FROM, T_APP} and T_APP < 128  # ignorable: a 1.0 station skips it by length
+
+
+def test_room_is_what_the_next_burst_has_left():
+    a = KissLink(cap=0)
+    n = a.open("RFCHAT", from_call="K9KSU")
+    a.set_mode(n, "n10-qpsk-r1/2")
+    assert a.room(n) == (40, 0, 60, "n10-qpsk-r1/2")  # 60 B control: header 1, group+from 17, T_APP's own 2
+    a.enqueue_app(b"x" * 10, n)
+    assert a.room(n)[0] == 30
+    a.enqueue(b"y" * 20, n)  # 20 + 2 + the zero before the data's first frame: 23 of 60
+    assert a.room(n)[1:3] == (37, 60)
+    a.set_mode(n, "n10-qpsk-r1/5")
+    assert a.room(n)[0] == 3  # 23 B: only 3 left, and the 10-byte item waits
+    p = KissLink(cap=0)
+    assert p.room(0)[0] == 23 - 1 - 2  # port 0 sends no group
+    with pytest.raises(ValueError):
+        a.room(5)
+
+
+def test_app_items_never_add_a_codeword_and_wait_their_turn():
+    a = KissLink(cap=0)
+    n = a.open("RFCHAT", from_call="K9KSU")
+    a.set_mode(n, "n10-qpsk-r1/2")
+    for i in range(3):
+        a.enqueue_app(bytes([i]) * 15, n, ack=i)
+    burst = a.next_burst()
+    assert len(burst.slots) == 1 and len(a.queue) == 1  # 30 of 40 bytes: the third waits
+    a.on_sent(burst)
+    assert a.take_acks() == [(n, 0), (n, 1)]
+    burst = a.next_burst()
+    a.on_sent(burst)
+    assert a.take_acks() == [(n, 2)] and a.queue == []
+    a.enqueue_app(b"z" * 41, n)  # bigger than this mode's room: it never fits, so it goes
+    assert a.next_burst() is None and a.events[-1] == f"BCAST {n} DROPPED 1"
+    with pytest.raises(ValueError):
+        a.enqueue_app(bytes(256), n)
+
+
+def test_riders_never_start_a_burst_or_add_a_codeword():
+    from data2g import kisslink as K
+
+    a, b = KissLink(cap=0), KissLink(cap=0)
+    na, nb = a.open("RFCHAT", from_call="K9KSU"), b.open("RFCHAT")
+    a.set_mode(na, "n10-qpsk-r1/2")
+    a.enqueue_app(b"status", na, ride=True)
+    a.enqueue_fill(b"~H K9KSU W9ABC:12", na, ack="f1")
+    a.enqueue_fill(b"F" * 40, na)  # won't fit the slack below
+    assert not a.has_starter() and a.next_burst() is None
+    a.enqueue(b"~P K9KSU 2 hi", na, ack="p")
+    burst, got = over_air(a, b, seed=82)
+    assert len(burst.slots) == 2  # the frame's one data codeword, fillers in its slack
+    assert got == [(nb, b"status", APP), (nb, b"~P K9KSU 2 hi", 0), (nb, b"~H K9KSU W9ABC:12", 0)]
+    assert [q[1] for q in a.queue] == [b"F" * 40]
+    a.on_sent(burst)
+    assert a.take_acks() == [(na, "f1"), (na, "p")]  # in queue order
+    a.enqueue(b"~R K9KSU W1AW-3 1", na)
+    a.clear_app(na)  # the filler goes, the frame stays
+    assert [q[3] for q in a.queue] == [0] and a.events[-1] == f"BCAST {na} DROPPED 1"
+    assert K.RIDERS == (K.APP_FILL, K.FILL)
+
+
+def test_app_bytes_on_a_shifting_port_share_the_room_with_reports():
+    a = shifting(cap=0)
+    a.enqueue_app(b"a" * 5)
+    burst = a.next_burst()
+    from data2g import kisslink as K
+    tlvs = K.parse_tlvs(b"".join(s.payload for s in burst.slots)[1:])
+    assert tlvs[T_APP] == b"a" * 5 and K.T_REPORTS in tlvs

@@ -24,6 +24,11 @@ inline constexpr int KISS_SETHARDWARE = 0x06;
 // reference; RXMODE, host to app, the mode of the burst whose frames follow.
 inline constexpr std::uint8_t KISS_SUB_REF = 0x11;
 inline constexpr std::uint8_t KISS_SUB_RXMODE = 0x12;
+// APP, host to app: a heard burst's app bytes (T_APP) on its group's port (docs/broadcast.md §3a)
+inline constexpr std::uint8_t KISS_SUB_APP = 0x13;
+// app_command's kinds, as kisslink's queue kinds (APP, APP_FILL, FILL), and APP CLEAR
+inline constexpr int KISS_APP = 16, KISS_APP_FILL = 17, KISS_FILL = 18, KISS_APP_CLEAR = 19;
+inline constexpr std::size_t KISS_APP_MAX = 255, KISS_FILL_MAX = 256;  // app item bytes; a filler is a frame
 
 // tnc.py's is_data: command 0, or VARA's 1 and 2 (TXDELAY and P carry one byte; issue #283)
 inline bool kiss_is_data(int cmd, std::size_t payload_size) {
@@ -35,6 +40,17 @@ inline bool kiss_is_data(int cmd, std::size_t payload_size) {
 std::optional<bool> refs_command(std::span<const std::uint8_t> payload);
 // tnc.rxmode_command: the same for "RXMODE ON" / "RXMODE OFF" (docs/broadcast.md §5).
 std::optional<bool> rxmode_command(std::span<const std::uint8_t> payload);
+// tnc.appdata_command: the same for "APPDATA ON" / "APPDATA OFF" (docs/broadcast.md §3a).
+std::optional<bool> appdata_command(std::span<const std::uint8_t> payload);
+struct AppCommand {
+    int kind;                 // KISS_APP, KISS_APP_FILL, KISS_FILL or KISS_APP_CLEAR
+    std::optional<Bytes> tag;  // TAG tttt: 2 bytes, acked as ACKMODE's
+    Bytes data;
+    bool operator==(const AppCommand&) const = default;
+};
+// tnc.app_command: SETHARDWARE "APP [FILL] [TAG tttt] hex", "FILL [TAG tttt] hex" or "APP CLEAR";
+// nullopt for anything else, odd or non-hex digits, or an item empty or too long.
+std::optional<AppCommand> app_command(std::span<const std::uint8_t> payload);
 // A KISS frame: a data frame (command 0) for `data` on `port` by default.
 Bytes kiss_encode(std::span<const std::uint8_t> data, int port = 0, int cmd = KISS_DATA);
 

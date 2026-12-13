@@ -1,5 +1,11 @@
 """The TNC's links: KISS byte framing and rigctld PTT."""
 
+import socket
+import threading
+import time
+
+import pytest
+
 from data2g import tnc
 
 
@@ -183,3 +189,38 @@ def test_kiss_rxmode_frames_go_only_to_clients_that_asked():
         srv.shutdown()
         srv.close_clients()
         srv.server_close()
+
+
+def test_app_commands_parse():
+    assert tnc.app_command(b"APP 0102") == (tnc.APP, None, b"\x01\x02")
+    assert tnc.app_command(b"app fill tag 00ff 0a\r\n") == (tnc.APP_FILL, b"\x00\xff", b"\x0a")
+    assert tnc.app_command(b"FILL TAG ABCD 7e7e") == (tnc.FILL, b"\xab\xcd", b"~~")
+    assert tnc.app_command(b"APP CLEAR") == (tnc.APP_CLEAR, None, b"")
+    for bad in (b"APP", b"APP 123", b"APP zz", b"APP TAG 12 00", b"APP 00 00", b"APP " + b"00" * 256,
+                b"FILL " + b"00" * 257, b"MODE n10-qpsk-r1/2", b"APPX 00"):
+        assert tnc.app_command(bad) is None, bad
+    assert tnc.app_command(b"FILL " + b"00" * 256) is not None
+    assert tnc.appdata_command(b"APPDATA ON") is True and tnc.appdata_command(b"APPDATA OFF") is False
+
+
+def test_app_frames_go_only_to_appdata_clients():
+    srv = tnc.KissServer(("127.0.0.1", 18370), lambda *f: None)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    on, off = socket.create_connection(("127.0.0.1", 18370), timeout=10), socket.create_connection(("127.0.0.1", 18370), timeout=10)
+    try:
+        on.sendall(tnc.kiss_encode(b"APPDATA ON", 0, tnc.SETHARDWARE))
+        deadline = time.time() + 10
+        while len(srv.appdata) < 1 and time.time() < deadline:
+            time.sleep(0.01)
+        srv.send_app(b"\xc0\x01", 3)
+        on.settimeout(5)
+        assert tnc.KissDecoder().feed(on.recv(4096)) == [(3 << 4 | tnc.SETHARDWARE, bytes([tnc.SUB_APP]) + b"\xc0\x01")]
+        off.settimeout(0.3)
+        with pytest.raises(socket.timeout):
+            off.recv(4096)
+    finally:
+        srv.shutdown()
+        srv.close_clients()
+        srv.server_close()
+        on.close()
+        off.close()

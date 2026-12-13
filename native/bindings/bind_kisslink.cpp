@@ -80,6 +80,16 @@ void bind_kisslink(py::module_& m) {
         }
         return out;
     };
+    // an ack object -> the id the link carries; an int ack keeps its low 16 bits (the ACKMODE tag: arq::ack_tag)
+    auto ack_id = [ack_objs](const py::object& self, const py::object& ack) -> std::optional<std::int64_t> {
+        if (ack.is_none()) return std::nullopt;
+        py::dict d = ack_objs(self);
+        const std::int64_t next = py::hasattr(self, "_ack_next") ? self.attr("_ack_next").cast<std::int64_t>() + 1 : 1;
+        self.attr("_ack_next") = py::int_(next);
+        const std::int64_t id = next << 16 | (py::isinstance<py::int_>(ack) ? (ack.cast<std::int64_t>() & 0xFFFF) : 0);
+        d[py::int_(id)] = ack;
+        return id;
+    };
     py::class_<KissLink>(k, "KissLink", py::dynamic_attr())
         .def(py::init([](int cap, const py::object& clock, int n_sent, const py::object& broadcast, int persist,
                          double slot_s, double busy_limit_s) {
@@ -141,19 +151,26 @@ void bind_kisslink(py::module_& m) {
              py::arg("dup") = false)
         .def("reset", &KissLink::reset)
         .def("enqueue",
-             [ack_objs](const py::object& self, const py::handle& f, int port, const py::object& ack, int cmd) {
-                 std::optional<std::int64_t> id;
-                 if (!ack.is_none()) {
-                     py::dict d = ack_objs(self);
-                     const std::int64_t next = py::hasattr(self, "_ack_next") ? self.attr("_ack_next").cast<std::int64_t>() + 1 : 1;
-                     self.attr("_ack_next") = py::int_(next);
-                     // an int ack keeps its low 16 bits (the ACKMODE tag: arq::ack_tag) in the id
-                     id = next << 16 | (py::isinstance<py::int_>(ack) ? (ack.cast<std::int64_t>() & 0xFFFF) : 0);
-                     d[py::int_(*id)] = ack;
-                 }
-                 self.cast<KissLink&>().enqueue(bytes_of(f), port, id, cmd);
+             [ack_id](const py::object& self, const py::handle& f, int port, const py::object& ack, int cmd) {
+                 self.cast<KissLink&>().enqueue(bytes_of(f), port, ack_id(self, ack), cmd);
              },
              py::arg("frame"), py::arg("port") = 0, py::arg("ack") = py::none(), py::arg("cmd") = 0)
+        .def("enqueue_app",
+             [ack_id](const py::object& self, const py::handle& f, int port, const py::object& ack, bool ride) {
+                 self.cast<KissLink&>().enqueue_app(bytes_of(f), port, ack_id(self, ack), ride);
+             },
+             py::arg("item"), py::arg("port") = 0, py::arg("ack") = py::none(), py::arg("ride") = false)
+        .def("enqueue_fill",
+             [ack_id](const py::object& self, const py::handle& f, int port, const py::object& ack) {
+                 self.cast<KissLink&>().enqueue_fill(bytes_of(f), port, ack_id(self, ack));
+             },
+             py::arg("frame"), py::arg("port") = 0, py::arg("ack") = py::none())
+        .def("has_starter", &KissLink::has_starter)
+        .def("clear_app", &KissLink::clear_app)
+        .def("room", [](KissLink& l, int n) {
+            const auto r = l.room(n);
+            return py::make_tuple(r.ctl, r.data, r.block, r.mode);
+        })
         .def("on_sent", [acks_py](const py::object& self, const py::handle& burst) {
             return acks_py(self, self.cast<KissLink&>().on_sent(burst_cpp(burst)), false);  // take_acks still has them
         })
