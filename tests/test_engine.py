@@ -599,6 +599,27 @@ def test_cleantxbuffer_mid_burst(data2g, snr):
         assert not settled
 
 
+def test_an_aborted_session_still_answers_its_peers_disc():
+    """#439: the callee's host ABORTs (LinBPQ, 3 s after an unanswered
+    DISCONNECT) before its DISC went. The caller's DISC still gets a
+    DISC_ACK under the dropped session's key, so the caller closes in one
+    exchange (CLIENT, not CLIENT unconfirmed after all its tries), and the
+    callee listens on: a new call is answered as before."""
+    a, b = Engine("W1AW", seed=1), Engine("K2XYZ", seed=2)
+    b.listen()
+    a.connect("K2XYZ", 2)
+    assert link(a, b, 12, 60, lambda: a.session.state == S.CONNECTED and b.session.state == S.CONNECTED)
+    b.abort()
+    b.listen()
+    b.events()
+    a.session.disconnect()
+    assert link(a, b, 12, 60, lambda: a.session.state == S.CLOSED, seed=1)
+    assert a.session.close_reason == "CLIENT"
+    assert b.session.state == S.LISTEN and not b.events()
+    a.connect("K2XYZ", 2)
+    assert link(a, b, 12, 60, lambda: a.session.state == S.CONNECTED and b.session.state == S.CONNECTED, seed=2)
+
+
 def test_cleantxbuffer_then_abort():
     """DATA2G ON: a session aborted with the limbo unsettled reports it
     first, its fate unknown (nothing acked yet)."""
@@ -1283,6 +1304,11 @@ def test_nods_on_audio(monkeypatch):
                 return super().choose(station, escalation)
             m = "fsk16r25-r1/2"
             return m, G.slots_for(G.MODES[m], 12.0, station.tx.pending(), station.peer_wants_dup)
+
+        def recommend(self, station):  # the data goes in fsk16r25 whatever is recommended: one steady mode, so
+            data, size, reply = super().recommend(station)  # that the reply's step fits a nod under any model
+            self.rec0 = getattr(self, "rec0", data)
+            return self.rec0, size, reply
 
         def observe_nod(self, now):
             self.nods_seen = getattr(self, "nods_seen", 0) + 1
