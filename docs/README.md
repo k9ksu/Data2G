@@ -11,7 +11,7 @@ at the time, with names that may since have moved.
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Map | Pipelines, layers, Python and native, the parity contract, where to start. |
 | [arq.md](arq.md) | Spec | The connected ARQ protocol: burst layout, control word, sessions, the gear shifter, state agreement. |
 | [bulk.md](bulk.md) | Experiment | data2g-bulk: one-way text transfer with RV 1 copies and timed bursts, and its studies. Not finished, no native port; may be reworked or dropped. |
-| [broadcast.md](broadcast.md) | Spec | Broadcast over KISS: named groups, group keys, rate-shifting reports. |
+| [broadcast.md](broadcast.md) | Spec | Broadcast over KISS: named groups, group keys, rate-shifting reports, app data in the control (k9ksu fork). |
 | [analog-slots.md](analog-slots.md) | Draft (shelved) | Client-defined analog latents (SSTVAE pictures, RADE voice) over Data2G: the API, the burst, hybrid ARQ, open questions. Shelved: Part 97 rules out mixing data and image/phone in one session. |
 | [sounding.md](sounding.md) | Tool | Over-the-air sounding: every mode in one WAV, and an offline report on a recording of it (decodes, genie channel, waveform integrity, the thresholds' predictions). |
 | [outcome-training-data.md](outcome-training-data.md) | Provenance | Every dataset in the outcome model's training mix and how to rebuild it. |

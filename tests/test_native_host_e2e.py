@@ -293,6 +293,27 @@ def test_two_hosts_over_named_pipes(tmp_path, request, worker):
         assert kiss_until(kb, 30, hello) == [rxmode, hello]
         assert kiss_wait(ka, tnc.KissDecoder(), 30, (1 << 4 | tnc.ACKMODE, b"\x00\x07"))
         wait([a, b], lambda: any(ln.startswith("BCAST 1 HEARD A ") for ln in b.lines), 30, "BCAST 1 HEARD A")
+        # app data (docs/broadcast.md section 3a): ROOM on A, then an app item alone goes control-only, acked to A,
+        # and reaches B's APPDATA ON client as an APP frame on the group's port, after the burst's RXMODE frame
+        a.send("BCAST ROOM 1")
+        wait([a, b], lambda: any(ln.startswith("BCAST 1 ROOM ") for ln in a.lines), 30, "BCAST 1 ROOM")
+        room = next(ln for ln in a.lines if ln.startswith("BCAST 1 ROOM "))
+        assert re.fullmatch(r"BCAST 1 ROOM ctl=\d+ data=0 block=\d+ mode=" + re.escape(kisslink.BROADCAST[2]), room), room
+        kb.sendall(tnc.kiss_encode(b"APPDATA ON", 0, tnc.SETHARDWARE))
+        time.sleep(0.3)
+        ka.sendall(tnc.kiss_encode(b"APP TAG 0008 c0ffee", 1, tnc.SETHARDWARE))
+        app = (1 << 4 | tnc.SETHARDWARE, bytes([tnc.SUB_APP]) + b"\xc0\xff\xee")
+        assert kiss_until(kb, 30, app) == [rxmode, app]
+        assert kiss_wait(ka, tnc.KissDecoder(), 30, (1 << 4 | tnc.ACKMODE, b"\x00\x08"))
+        # sender reports (docs/broadcast.md section 5, RXFROM): B's RXFROM ON client gets the burst's sender on the
+        # group's port, after its RXMODE frame and ahead of its app bytes
+        kb.sendall(tnc.kiss_encode(b"RXFROM ON", 0, tnc.SETHARDWARE))
+        time.sleep(0.3)
+        ka.sendall(tnc.kiss_encode(b"APP TAG 0009 0bad", 1, tnc.SETHARDWARE))
+        frm = (1 << 4 | tnc.SETHARDWARE, bytes([tnc.SUB_RXFROM]) + b"RXFROM A")
+        app = (1 << 4 | tnc.SETHARDWARE, bytes([tnc.SUB_APP]) + b"\x0b\xad")
+        assert kiss_until(kb, 30, app) == [rxmode, frm, app]
+        assert kiss_wait(ka, tnc.KissDecoder(), 30, (1 << 4 | tnc.ACKMODE, b"\x00\x09"))
         back = (tnc.DATA, ui_frame("APRS", "B", b"and back"))
         kb.sendall(tnc.kiss_encode(back[1]))
         assert kiss_until(ka, 30, back) == [back]

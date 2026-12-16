@@ -196,6 +196,7 @@ ControlRead read_control(const std::map<int, Bytes>& tlvs) {
         if (it->second.size() < 2 || (it->second.size() - 2) % 3) throw std::invalid_argument("T_REPORTS length");
         c.reports = it->second;
     }
+    if (auto it = tlvs.find(T_APP); it != tlvs.end() && !it->second.empty()) c.app = it->second;
     return c;
 }
 
@@ -314,12 +315,32 @@ void KissLink::drop_where(int port, const std::function<bool(const Queued&)>& wh
 
 void KissLink::enqueue(Bytes frame, int port, std::optional<std::int64_t> ack, int cmd) {
     if (cmd < 0 || cmd > 0x0F) throw std::invalid_argument("KISS command " + std::to_string(cmd) + ": must be 0..15");
+    push(std::move(frame), port, ack, cmd);
+}
+
+void KissLink::enqueue_app(Bytes item, int port, std::optional<std::int64_t> ack, bool ride) {
+    if (item.size() > APP_MAX)
+        throw std::invalid_argument("a " + std::to_string(item.size()) + "-byte app item: at most " + std::to_string(APP_MAX));
+    push(std::move(item), port, ack, ride ? APP_FILL : APP);
+}
+
+void KissLink::enqueue_fill(Bytes frame, int port, std::optional<std::int64_t> ack) { push(std::move(frame), port, ack, FILL); }
+
+void KissLink::push(Bytes frame, int port, std::optional<std::int64_t> ack, int kind) {
     if (!ports.count(port)) {
         events.push_back("BCAST " + std::to_string(port) + " DROPPED 1");
         return;
     }
     if (frame.empty()) return;  // nothing to send (and an empty frame reads as padding: unpack_frames)
-    queue.push_back({port, std::move(frame), ack, cmd});
+    queue.push_back({port, std::move(frame), ack, kind});
+}
+
+bool KissLink::has_starter() const {
+    return std::any_of(queue.begin(), queue.end(), [](const Queued& q) { return !is_rider(q.cmd); });
+}
+
+void KissLink::clear_app(int n) {
+    drop_where(n, [n](const Queued& q) { return q.port == n && (q.cmd == APP || q.cmd == APP_FILL || q.cmd == FILL); });
 }
 
 namespace {
@@ -374,9 +395,9 @@ std::pair<std::string, int> KissLink::route(const Port& port, ByteView frame, in
     return {port.mode, static_cast<int>(arq::SIZE_S.size()) - 1};
 }
 
-// Control codeword payloads: header, the group, and on a shifting port as
-// many fresh reports as fit.
-std::vector<Bytes> KissLink::control(const arq::Mode& m, int n, const Port& port, int sender) {
+// The control's TLVs but the app's: the group, and on a shifting port as many
+// fresh reports as fit.
+Bytes KissLink::control_body(const arq::Mode& m, int n, const Port& port, int sender) {
     const std::size_t pb = static_cast<std::size_t>(arq::ctl_payload_bytes(m));
     const int n_max = std::min(arq::MAX_CTL, arq::max_ctl(m));
     Bytes body = group_tlv(n, port);
@@ -398,7 +419,26 @@ std::vector<Bytes> KissLink::control(const arq::Mode& m, int n, const Port& port
         const Bytes t = tlv(T_REPORTS, rep);
         body.insert(body.end(), t.begin(), t.end());
     }
+    return body;
+}
+
+int KissLink::app_room(const arq::Mode& m, std::size_t body) {
+    const std::size_t pb = static_cast<std::size_t>(arq::ctl_payload_bytes(m));
+    const int n_ctl = std::max(1, ceil_div(1 + body, pb));
+    return std::max(0, std::min(static_cast<int>(APP_MAX), n_ctl * static_cast<int>(pb) - 1 - static_cast<int>(body) - 2));
+}
+
+// Control codeword payloads: header, the group, on a shifting port as many
+// fresh reports as fit, then `app` (T_APP) in the room left, never another codeword.
+std::vector<Bytes> KissLink::control(const arq::Mode& m, int n, const Port& port, int sender, const Bytes& app) {
+    const std::size_t pb = static_cast<std::size_t>(arq::ctl_payload_bytes(m));
+    Bytes body = control_body(m, n, port, sender);
     const int n_ctl = std::max(1, ceil_div(1 + body.size(), pb));
+    if (!app.empty()) {
+        if (static_cast<int>(app.size()) > app_room(m, body.size())) throw std::invalid_argument("app bytes past the control's room");
+        const Bytes t = tlv(T_APP, app);
+        body.insert(body.end(), t.begin(), t.end());
+    }
     Bytes stream{static_cast<std::uint8_t>(VERSION << 4 | (port.dup ? DUP : 0) | (n_ctl - 1))};
     stream.insert(stream.end(), body.begin(), body.end());
     stream.resize(static_cast<std::size_t>(n_ctl) * pb, 0);
@@ -527,60 +567,133 @@ std::vector<arq::TxBurstPtr> KissLink::next_bursts() {
     return out;
 }
 
-arq::TxBurstPtr KissLink::next_burst() {
-    while (!queue.empty()) {
-        const int n = queue[0].port;
-        const int first_cmd = queue[0].cmd;
-        const Port& port = ports.at(n);
-        const auto [mode, hint] = route(port, queue[0].frame, first_cmd);
-        const arq::Mode& m = arq::mode_at(mode);
-        int sender = 0;
-        if (port.shift && first_cmd == 0)
-            if (const auto ax = parse_ax25(queue[0].frame)) {
-                sender = station_hash(ax->sender);
-                me.insert(sender);
+struct KissLink::Plan {
+    const Queued* lead = nullptr;  // the port's first queued frame; none: a control-only burst
+    std::string mode;
+    int hint = 0;
+    const arq::Mode* m = nullptr;
+    int sender = 0;
+    Bytes body;                          // control TLVs but the app's
+    std::vector<const Queued*> apps;     // in queue order
+    int app_room = 0, app_used = 0;
+    std::vector<const Queued*> frames;   // frames, then fillers
+    std::size_t size = 0, pb = 0, room = 0, data_room = 0;
+};
+
+// What a burst on port n would carry now, the queue left as it is (kisslink.py _plan).
+KissLink::Plan KissLink::plan(int n) {
+    Plan p;
+    const Port& port = ports.at(n);
+    for (const auto& q : queue)
+        if (q.port == n && q.cmd <= 0x0F) {
+            p.lead = &q;
+            break;
+        }
+    if (p.lead) {
+        std::tie(p.mode, p.hint) = route(port, p.lead->frame, p.lead->cmd);
+    } else {
+        p.mode = port.mode;
+        p.hint = static_cast<int>(arq::SIZE_S.size()) - 1;
+    }
+    p.m = &arq::mode_at(p.mode);
+    if (p.lead && port.shift && p.lead->cmd == 0)
+        if (const auto ax = parse_ax25(p.lead->frame)) p.sender = station_hash(ax->sender);
+    p.body = control_body(*p.m, n, port, p.sender);
+    p.app_room = app_room(*p.m, p.body.size());
+    std::set<const Queued*> chosen;
+    for (int kind : {APP, APP_FILL})  // items that may start a burst first: a rider never crowds one out
+        for (const auto& q : queue)
+            if (q.port == n && q.cmd == kind && p.app_used + static_cast<int>(q.frame.size()) <= p.app_room) {
+                chosen.insert(&q);
+                p.app_used += static_cast<int>(q.frame.size());
             }
-        const auto ctl = control(m, n, port, sender);
-        const int start = (1 + port.dup) * static_cast<int>(ctl.size());  // control slots: the first data slot
-        const double seconds = mode != port.mode ? arq::SIZE_S.at(static_cast<std::size_t>(hint)) : BROADCAST_S;
-        const std::size_t pb = static_cast<std::size_t>(arq::payload_bytes(m));
-        // the size class is a preference: a burst grows to carry its first
-        // frame, up to what its header can say
-        const int limit = m.is_cpm() ? start + tables::CPM.max_data : config::max_codewords(m.ofdm->sync_band);
-        const int need = start + ceil_div(framed(queue[0].frame, 0, pb, first_cmd).size(), pb);
-        const int n_max = std::min(limit, std::max(arq::slots_for(m, seconds), need));
-        const std::size_t room = static_cast<std::size_t>(n_max - start) * pb;
-        std::vector<Queued> taken, rest;
-        std::size_t size = 0;
-        for (auto& q : queue) {
-            const std::size_t k = framed(q.frame, size, pb, q.cmd).size();
-            if (q.port == n && route(port, q.frame, q.cmd).first == mode && size + k <= room) {
-                size += k;
-                taken.push_back(std::move(q));
-            } else {
-                rest.push_back(std::move(q));
+    for (const auto& q : queue)
+        if (chosen.count(&q)) p.apps.push_back(&q);  // in queue order on air
+    if (!p.lead) return p;
+    const arq::Mode& m = *p.m;
+    const int n_ctl = std::max(1, ceil_div(1 + p.body.size(), static_cast<std::size_t>(arq::ctl_payload_bytes(m))));
+    const int start = (1 + port.dup) * n_ctl;  // control slots: the first data slot
+    const double seconds = p.mode != port.mode ? arq::SIZE_S.at(static_cast<std::size_t>(p.hint)) : BROADCAST_S;
+    p.pb = static_cast<std::size_t>(arq::payload_bytes(m));
+    // the size class is a preference: a burst grows to carry its first
+    // frame, up to what its header can say
+    const int limit = m.is_cpm() ? start + tables::CPM.max_data : config::max_codewords(m.ofdm->sync_band);
+    const int need = start + ceil_div(framed(p.lead->frame, 0, p.pb, p.lead->cmd).size(), p.pb);
+    const int n_max = std::min(limit, std::max(arq::slots_for(m, seconds), need));
+    p.room = static_cast<std::size_t>(n_max - start) * p.pb;
+    for (const auto& q : queue)
+        if (q.port == n && q.cmd <= 0x0F && route(port, q.frame, q.cmd).first == p.mode) {
+            const std::size_t k = framed(q.frame, p.size, p.pb, q.cmd).size();
+            if (p.size + k <= p.room) {
+                p.frames.push_back(&q);
+                p.size += k;
             }
         }
-        if (taken.empty()) {  // the first frame alone doesn't fit: it never will in this mode
+    if (!p.frames.empty()) {  // fillers: only in the last data codeword's slack, never another codeword
+        const std::size_t slack = static_cast<std::size_t>(ceil_div(p.size, p.pb)) * p.pb;
+        for (const auto& q : queue)
+            if (q.port == n && q.cmd == FILL) {
+                const std::size_t k = framed(q.frame, p.size, p.pb).size();
+                if (p.size + k <= slack) {
+                    p.frames.push_back(&q);
+                    p.size += k;
+                }
+            }
+        p.data_room = slack - p.size;
+    }
+    return p;
+}
+
+KissLink::Room KissLink::room(int n) {
+    if (!ports.count(n)) throw std::invalid_argument("port " + std::to_string(n) + " is not open");
+    const Plan p = plan(n);
+    return Room{p.app_room - p.app_used, static_cast<int>(p.data_room), arq::payload_bytes(*p.m), p.mode};
+}
+
+arq::TxBurstPtr KissLink::next_burst() {
+    for (;;) {
+        const auto first = std::find_if(queue.begin(), queue.end(), [](const Queued& q) { return !is_rider(q.cmd); });
+        if (first == queue.end()) return nullptr;
+        const int n = first->port;
+        const Plan p = plan(n);
+        const Port& port = ports.at(n);
+        if (p.lead && p.frames.empty()) {  // the first frame alone doesn't fit: it never will in this mode
             if (arq::log_enabled(LOG, 40))
                 arq::log_write(LOG, 40, arq::format("%zu-byte frame dropped: a %s burst carries at most %zu",
-                                                    rest[0].frame.size(), mode.c_str(), room - (first_cmd ? 4u : 3u)));
-            rest.erase(rest.begin());
-            queue = std::move(rest);
+                                                    p.lead->frame.size(), p.mode.c_str(), p.room - (p.lead->cmd ? 4u : 3u)));
+            queue.erase(queue.begin() + (p.lead - queue.data()));
             events.push_back("BCAST " + std::to_string(n) + " DROPPED 1");
             continue;
         }
-        queue = std::move(rest);
+        if (!p.lead && std::none_of(p.apps.begin(), p.apps.end(), [](const Queued* q) { return q->cmd == APP; })) {
+            if (arq::log_enabled(LOG, 40))  // an APP item bigger than the room
+                arq::log_write(LOG, 40, arq::format("%zu-byte app item dropped: a %s control holds at most %d",
+                                                    first->frame.size(), p.mode.c_str(), p.app_room));
+            queue.erase(first);
+            events.push_back("BCAST " + std::to_string(n) + " DROPPED 1");
+            continue;
+        }
+        if (p.sender) me.insert(p.sender);
+        Bytes app;
+        for (const Queued* q : p.apps) app.insert(app.end(), q->frame.begin(), q->frame.end());
         std::vector<Bytes> frames;
         std::vector<int> cmds;
-        for (auto& q : taken) {
-            frames.push_back(std::move(q.frame));
-            cmds.push_back(q.cmd);
+        for (const Queued* q : p.frames) {
+            frames.push_back(q->frame);
+            cmds.push_back(q->cmd <= 0x0F ? q->cmd : 0);
         }
-        auto data = pack_frames(frames, pb, cmds);
+        std::set<const Queued*> used(p.apps.begin(), p.apps.end());
+        used.insert(p.frames.begin(), p.frames.end());
+        std::vector<Queued> taken, rest;  // in queue order: their acks come so
+        for (auto& q : queue) (used.count(&q) ? taken : rest).push_back(std::move(q));
+        queue = std::move(rest);
+        const auto ctl = control(*p.m, n, port, p.sender, app);
+        const int start = (1 + port.dup) * static_cast<int>(ctl.size());
+        std::vector<Bytes> data;
+        if (!frames.empty()) data = pack_frames(frames, p.pb, cmds);
         const int key = port.key();
         auto b = std::make_shared<arq::TxBurst>();
-        b->submode = mode;
+        b->submode = p.mode;
         for (std::size_t i = 0; i < ctl.size(); ++i)
             for (int rv = 0; rv <= static_cast<int>(port.dup); ++rv)
                 b->slots.push_back({arq::ctl_mask(0, static_cast<int>(i), key), rv, ctl[i]});
@@ -594,7 +707,6 @@ arq::TxBurstPtr KissLink::next_burst() {
             if (q.ack) inflight_acks_.emplace_back(n, *q.ack);
         return b;
     }
-    return nullptr;
 }
 
 // The burst's control, checked under the key of the group it names.
@@ -625,7 +737,7 @@ std::optional<std::tuple<ControlRead, int>> KissLink::read_burst_control(arq::Pl
             auto p = rx.decode_plain(0, mask);
             if (!p && f == 2) p = rx.decode_pair(0, mask);
             if (!p || *p != c0) return std::nullopt;
-            return std::tuple{ControlRead{who->first, who->second, std::nullopt, c0[0] >> 4}, UNREAD};
+            return std::tuple{ControlRead{who->first, who->second, std::nullopt, std::nullopt, c0[0] >> 4}, UNREAD};
         };
         if (c0[0] >> 4 > VERSION) {
             if (auto got = unread()) return got;
@@ -664,7 +776,10 @@ std::optional<std::tuple<ControlRead, int>> KissLink::read_burst_control(arq::Pl
             ControlRead out{read_control(parse_tlvs(ByteView(stream).subspan(1))).group, std::nullopt, std::nullopt};
             try {
                 const auto whole = read_control(parse_tlvs(ByteView(c0).subspan(1), true));
-                if (whole.group == out.group) out.call = whole.call;
+                if (whole.group == out.group) {  // the app bytes too, when they lie whole in codeword 0
+                    out.call = whole.call;
+                    out.app = whole.app;
+                }
             } catch (const std::invalid_argument&) {
             }
             return std::tuple{out, f * n_ctl};
@@ -764,6 +879,9 @@ std::optional<std::vector<RxFrame>> KissLink::on_burst(const arq::Heard& r, arq:
         for (int i : mine) {
             events.push_back("BCAST " + std::to_string(i) + " HEARD" + (c.call ? " " + *c.call : "") + snr);
             if (lost) events.push_back("BCAST " + std::to_string(i) + " LOST " + std::to_string(lost));
+            if (senders && (c.app || !frames.empty()))  // whose they are, first (RXFROM)
+                out.push_back({i, c.call ? Bytes(c.call->begin(), c.call->end()) : Bytes{}, FROM});
+            if (c.app) out.push_back({i, *c.app, APP});  // the app bytes first: the host's APP frame (§3a)
             for (const auto& f : frames) out.push_back({i, f.data, f.cmd});
         }
         return out;
@@ -792,6 +910,7 @@ std::optional<std::vector<RxFrame>> KissLink::on_burst(const arq::Heard& r, arq:
     for (int i : mine) {
         events.push_back("BCAST " + std::to_string(i) + " HEARD" + snr);
         if (lost) events.push_back("BCAST " + std::to_string(i) + " LOST " + std::to_string(lost));
+        if (senders && !frames.empty()) out.push_back({i, {}, FROM});  // the sender went with the control: unknown (RXFROM)
         for (const auto& f : frames) out.push_back({i, f.data, f.cmd});
     }
     return out;

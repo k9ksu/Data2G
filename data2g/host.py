@@ -41,7 +41,8 @@ back to the default when the client goes), CWID OFF|ON|ONLY [wpm] (DATA2G ON: th
 off, with the ID frames, or in their place; without DATA2G ON, VARA's CWID is
 accepted and ignored: the operator's --cw-id stands); broadcast:
 BCAST OPEN group [FROM call] (-> BCAST PORT n), BCAST CLOSE n, BCAST MODE n
-[AUTO] [DUP] mode, MODES (MODE name bandwidth bytes-per-codeword max-codewords
+[AUTO] [DUP] mode, BCAST ROOM n (-> BCAST n ROOM ctl= data= block= mode=: the
+k9ksu fork's app data, docs/broadcast.md section 3a), MODES (MODE name bandwidth bytes-per-codeword max-codewords
 seconds-at-1 seconds-at-max lines, then CHANNELS c... and THRESHOLD name dB...
 lines: mode_lines); show of hands (Data2G, docs/arq.md §9):
 HAND SEND ref tag d channel hex16 (send a Hand d seconds after the end of
@@ -89,7 +90,8 @@ from .arq import modes  # noqa: E402
 from .arq import session as S  # noqa: E402
 from .arq.engine import Engine  # noqa: E402
 from .config import FS, PROFILE  # noqa: E402
-from .tnc import KissServer, Rigctld  # noqa: E402
+from . import kisslink  # noqa: E402
+from .tnc import APP_CLEAR, KissServer, Rigctld  # noqa: E402
 
 log = logging.getLogger("data2g.host")
 VERSION = f"Data2G {__version__}"
@@ -327,6 +329,10 @@ class Host:
                 if len(words) >= 3 and kw[-2] == "FROM":
                     words, call = words[:-2], words[-1]
                 return f"BCAST PORT {link.open(' '.join(words), call)}"
+            if kw[0] == "ROOM" and len(args) == 2:  # docs/broadcast.md §3a
+                n = int(args[1])
+                ctl, data, pb, mode = link.room(n)
+                return f"BCAST {n} ROOM ctl={ctl} data={data} block={pb} mode={mode}"
             if kw[0] == "CLOSE" and len(args) == 2:
                 link.close(int(args[1]))
                 return "OK"
@@ -484,6 +490,19 @@ def _addr(s: str, default_host: str) -> tuple[str, int] | None:
     if not sep or not port.isdigit() or not 0 < int(port) < 65536:
         return None
     return host.strip("[]") or default_host, int(port)
+
+
+def kiss_in(link, port: int, frame: bytes, ack, kcmd: int):
+    """A KISS client's frame, app item, filler or APP CLEAR (tnc.app_command's
+    kinds, docs/broadcast.md §3a) into the link's queue."""
+    if kcmd in (kisslink.APP, kisslink.APP_FILL):
+        link.enqueue_app(frame, port, ack, ride=kcmd == kisslink.APP_FILL)
+    elif kcmd == kisslink.FILL:
+        link.enqueue_fill(frame, port, ack)
+    elif kcmd == APP_CLEAR:
+        link.clear_app(port)
+    else:
+        link.enqueue(frame, port, ack, kcmd)
 
 
 def _hand_arg(s: str, rx: str) -> str:
@@ -646,6 +665,7 @@ def serve(a, pa, stop: threading.Event | None = None):
     from .kisslink import KissLink
 
     link = KissLink(cap=KISS_BW_CAP[a.kiss_bw], broadcast=a.broadcast_mode, busy_limit_s=a.kiss_busy_limit)
+    link.senders = True  # each burst's sender, for the KISS port's RXFROM ON clients (docs/broadcast.md §5)
     engine = Engine(a.mycall or "NOCALL", ptt_delay_s=a.ptt_on_delay_ms / 1000, record_dir=a.record_dir,
                     min_header_score=a.min_header_score, kiss=link, stats_interval_s=a.stats_interval)
     engine.cw_id, engine.cw_wpm = getattr(a, "cw_id", "off"), getattr(a, "cw_wpm", cwid.WPM)  # (a test's args may lack them)
@@ -705,7 +725,7 @@ def serve(a, pa, stop: threading.Event | None = None):
                         engine.disconnect()
                 elif kind == "kiss":
                     port, frame, ack, kcmd = v
-                    link.enqueue(frame, port, ack, kcmd)
+                    kiss_in(link, port, frame, ack, kcmd)
                 else:
                     host.data_in(v)
             _send_cmd(cmd, host)  # replies at once, not after the audio step (clients time out at ~2 s)
@@ -748,7 +768,12 @@ def serve(a, pa, stop: threading.Event | None = None):
             for mode, frames in engine.take_kiss_bursts():
                 kiss.send_rxmode(mode)  # to its RXMODE ON clients, ahead of the burst's frames
                 for port, f, kcmd in frames:
-                    kiss.broadcast(f, port, kcmd)
+                    if kcmd == kisslink.FROM:  # the burst's sender: to its RXFROM ON clients (docs/broadcast.md §5)
+                        kiss.send_from(f.decode("ascii", "replace"), port)
+                    elif kcmd == kisslink.APP:  # the burst's app bytes: to its APPDATA ON clients (docs/broadcast.md §3a)
+                        kiss.send_app(f, port)
+                    else:
+                        kiss.broadcast(f, port, kcmd)
             for port, ack in link.take_acks():
                 kiss.send_ack(ack, port)
     finally:
