@@ -25,6 +25,7 @@ SETHARDWARE = 0x06
 SUB_REF = 0x11
 SUB_RXMODE = 0x12
 SUB_APP = 0x13  # host to app: a heard burst's app bytes (T_APP), on its group's port (docs/broadcast.md §3a)
+SUB_RXFROM = 0x14  # host to app: "RXFROM [call]", the sender of the burst whose frames follow, on its group's port (§5)
 # app_command's kinds, as data2g.kisslink's queue kinds (APP, APP_FILL, FILL), and APP CLEAR
 APP, APP_FILL, FILL, APP_CLEAR = 16, 17, 18, 19
 APP_MAX, FILL_MAX = 255, 256  # app item bytes (one TLV length byte); a filler is a frame
@@ -58,6 +59,13 @@ def rxmode_command(payload: bytes) -> bool | None:
     gets RXMODE frames, docs/broadcast.md §5) -> True / False; None for
     anything else (_on_off)."""
     return _on_off(payload, "RXMODE")
+
+
+def rxfrom_command(payload: bytes) -> bool | None:
+    """SETHARDWARE "RXFROM ON" / "RXFROM OFF" (per connection: this client
+    gets RXFROM frames, docs/broadcast.md §5) -> True / False; None for
+    anything else (_on_off)."""
+    return _on_off(payload, "RXFROM")
 
 
 def _words(payload: bytes) -> list[str]:
@@ -202,6 +210,7 @@ class KissServer(socketserver.ThreadingTCPServer):
         self.refs = set()  # clients that sent REFS ON
         self.rxmodes = set()  # clients that sent RXMODE ON
         self.appdata = set()  # clients that sent APPDATA ON
+        self.rxfroms = set()  # clients that sent RXFROM ON
         self.acks, self._n_acks = {}, 0  # ACKMODE id -> (client, tag)
         super().__init__(addr, _KissHandler)
 
@@ -230,6 +239,13 @@ class KissServer(socketserver.ThreadingTCPServer):
         """A heard burst's app bytes (T_APP) on its group's `port`, to the
         clients that asked (APPDATA ON), ahead of that burst's frames."""
         self._send_sub(self.appdata, SUB_APP, data, port)
+
+    def send_from(self, call: str, port: int):
+        """The sender of a heard burst on its group's `port`, as "RXFROM call"
+        ("RXFROM" alone if its control was lost) to the clients that asked
+        (RXFROM ON, docs/broadcast.md §5), ahead of that burst's app bytes and
+        frames."""
+        self._send_sub(self.rxfroms, SUB_RXFROM, f"RXFROM {call}".rstrip(), port)
 
     def _send_sub(self, asked: set, sub: int, text: str | bytes, port: int = 0):
         """A SETHARDWARE subcommand frame (port 0 unless said) to the clients in `asked`."""
@@ -291,6 +307,10 @@ class _KissHandler(socketserver.BaseRequestHandler):
                         with srv.lock:
                             (srv.appdata.add if on else srv.appdata.discard)(self.request)
                         log.info("KISS client %s: APPDATA %s", peer, "ON" if on else "OFF")
+                    elif cmd & 0x0F == SETHARDWARE and (on := rxfrom_command(payload)) is not None:
+                        with srv.lock:
+                            (srv.rxfroms.add if on else srv.rxfroms.discard)(self.request)
+                        log.info("KISS client %s: RXFROM %s", peer, "ON" if on else "OFF")
                     elif cmd & 0x0F == SETHARDWARE and (app := app_command(payload)) is not None:
                         kind, tag, item = app
                         ack = None
@@ -310,6 +330,7 @@ class _KissHandler(socketserver.BaseRequestHandler):
                 srv.refs.discard(self.request)
                 srv.rxmodes.discard(self.request)
                 srv.appdata.discard(self.request)
+                srv.rxfroms.discard(self.request)
                 srv.acks = {k: v for k, v in srv.acks.items() if v[0] is not self.request}
             log.info("KISS client %s disconnected", peer)
 

@@ -120,6 +120,10 @@ KissServer::KissServer(const QHostAddress& addr, quint16 port,
                         if (*on) appdata_.insert(c);
                         else appdata_.erase(c);
                         logf(INFO, "KISS client: APPDATA %s", *on ? "ON" : "OFF");
+                    } else if (const auto on = (cmd & 0x0F) == tnc::KISS_SETHARDWARE ? tnc::rxfrom_command(payload) : std::nullopt) {
+                        if (*on) rxfroms_.insert(c);
+                        else rxfroms_.erase(c);
+                        logf(INFO, "KISS client: RXFROM %s", *on ? "ON" : "OFF");
                     } else if (auto app = (cmd & 0x0F) == tnc::KISS_SETHARDWARE ? tnc::app_command(payload) : std::nullopt) {
                         std::optional<std::int64_t> id;  // docs/broadcast.md §3a: TAG acked as an ACKMODE frame is
                         if (app->tag) {
@@ -137,6 +141,7 @@ KissServer::KissServer(const QHostAddress& addr, quint16 port,
                 refs_.erase(c);
                 rxmodes_.erase(c);
                 appdata_.erase(c);
+                rxfroms_.erase(c);
                 std::erase_if(acks_, [c](const auto& kv) { return kv.second.first == c; });
                 c->deleteLater();
                 logf(INFO, "KISS client %s disconnected", peer.c_str());
@@ -160,6 +165,11 @@ void KissServer::send_ref(const std::string& line) { send_sub(refs_, tnc::KISS_S
 void KissServer::send_rxmode(const std::string& mode) { send_sub(rxmodes_, tnc::KISS_SUB_RXMODE, "RXMODE " + mode); }
 
 void KissServer::send_app(const tnc::Bytes& data, int port) { send_sub(appdata_, tnc::KISS_SUB_APP, data, port); }
+
+void KissServer::send_from(const std::string& call, int port) {
+    const std::string text = call.empty() ? "RXFROM" : "RXFROM " + call;
+    send_sub(rxfroms_, tnc::KISS_SUB_RXFROM, tnc::Bytes(text.begin(), text.end()), port);
+}
 
 void KissServer::send_sub(const std::set<QTcpSocket*>& asked, std::uint8_t sub, const std::string& text) {
     send_sub(asked, sub, tnc::Bytes(text.begin(), text.end()), 0);

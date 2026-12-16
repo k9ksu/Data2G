@@ -64,6 +64,8 @@ std::optional<bool> rxmode_command(std::span<const std::uint8_t> payload) { retu
 
 std::optional<bool> appdata_command(std::span<const std::uint8_t> payload) { return on_off(payload, "APPDATA"); }
 
+std::optional<bool> rxfrom_command(std::span<const std::uint8_t> payload) { return on_off(payload, "RXFROM"); }
+
 std::optional<AppCommand> app_command(std::span<const std::uint8_t> payload) {
     const auto w = words_of(payload);
     if (w == std::vector<std::string>{"APP", "CLEAR"}) return AppCommand{KISS_APP_CLEAR, std::nullopt, {}};

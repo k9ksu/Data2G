@@ -26,6 +26,8 @@ inline constexpr std::uint8_t KISS_SUB_REF = 0x11;
 inline constexpr std::uint8_t KISS_SUB_RXMODE = 0x12;
 // APP, host to app: a heard burst's app bytes (T_APP) on its group's port (docs/broadcast.md §3a)
 inline constexpr std::uint8_t KISS_SUB_APP = 0x13;
+// RXFROM, host to app: "RXFROM [call]", the sender of the burst whose frames follow, on its group's port (§5)
+inline constexpr std::uint8_t KISS_SUB_RXFROM = 0x14;
 // app_command's kinds, as kisslink's queue kinds (APP, APP_FILL, FILL), and APP CLEAR
 inline constexpr int KISS_APP = 16, KISS_APP_FILL = 17, KISS_FILL = 18, KISS_APP_CLEAR = 19;
 inline constexpr std::size_t KISS_APP_MAX = 255, KISS_FILL_MAX = 256;  // app item bytes; a filler is a frame
@@ -42,6 +44,8 @@ std::optional<bool> refs_command(std::span<const std::uint8_t> payload);
 std::optional<bool> rxmode_command(std::span<const std::uint8_t> payload);
 // tnc.appdata_command: the same for "APPDATA ON" / "APPDATA OFF" (docs/broadcast.md §3a).
 std::optional<bool> appdata_command(std::span<const std::uint8_t> payload);
+// tnc.rxfrom_command: the same for "RXFROM ON" / "RXFROM OFF" (docs/broadcast.md §5).
+std::optional<bool> rxfrom_command(std::span<const std::uint8_t> payload);
 struct AppCommand {
     int kind;                 // KISS_APP, KISS_APP_FILL, KISS_FILL or KISS_APP_CLEAR
     std::optional<Bytes> tag;  // TAG tttt: 2 bytes, acked as ACKMODE's

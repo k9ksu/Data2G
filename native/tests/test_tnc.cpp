@@ -51,6 +51,9 @@ int main() {
     check::is_true(tnc::appdata_command(std::span(reinterpret_cast<const std::uint8_t*>(on.data()), on.size())) == true &&
                    tnc::appdata_command(std::span(reinterpret_cast<const std::uint8_t*>(off.data()), off.size())) == false,
                    "APPDATA");
+    const std::string from_on = "rxfrom on\r", from_off = "RXFROM OFF", from_bad = "RXFROM";
+    auto rxfrom = [](const std::string& s) { return tnc::rxfrom_command(std::span(reinterpret_cast<const std::uint8_t*>(s.data()), s.size())); };
+    check::is_true(rxfrom(from_on) == true && rxfrom(from_off) == false && !rxfrom(from_bad) && !rxfrom(on), "RXFROM");
 
     return check::report("test_tnc");
 }
