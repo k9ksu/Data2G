@@ -6,7 +6,7 @@ license asks a Modified Version to document how it differs from the Standard Ver
 The changes are made available to the Copyright Holder, under the Original License, as a pull request
 to the upstream project (section 4(a)).
 
-Base: Data2G v1.0.0-beta3 (`5bd22dd`).
+Base: Data2G v1.0.0-beta3 (`5bd22dd`), merged with upstream master `57b05f5` (2026-12-16).
 
 ## App data in the control (2026-12)
 
