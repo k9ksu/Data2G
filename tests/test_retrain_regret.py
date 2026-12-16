@@ -1,8 +1,14 @@
 """scripts/retrain_regret.py: the regret of the ensemble-mean pick."""
 
+import sys
+from pathlib import Path
+
 import numpy as np
 
-from scripts.retrain_regret import regret
+# as tests/test_arq_policy.py imports train_outcome: `pytest tests` (the console script, as CI runs it)
+# doesn't put the repository root on sys.path, so `from scripts...` fails to import there
+sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+from retrain_regret import regret  # noqa: E402
 
 
 def test_regret_is_zero_where_members_agree_and_counts_goodput_where_not():
