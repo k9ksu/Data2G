@@ -8,6 +8,10 @@ to the upstream project (section 4(a)).
 
 Base: Data2G v1.0.0-beta3 (`5bd22dd`), merged with upstream master `57b05f5` (2026-12-16).
 
+Version: this fork reports `1.0.0-beta3+k9ksu.1` (the upstream version it is based on, then
+`+k9ksu.N`), in the GUI's About box and in the host's answer to `VERSION`, so it can't be mistaken
+for the Standard Version. The tag is fork-only: it is never part of a change offered upstream.
+
 ## App data in the control (2026-12)
 
 Spec: [docs/broadcast.md section 3a](docs/broadcast.md#3a-app-data-in-the-control-k9ksu-fork).
