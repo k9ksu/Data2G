@@ -16,6 +16,7 @@
 #include "hand/hand.hpp"
 #include "tables/cpm.hpp"
 #include "tables/predictor.hpp"
+#include "tnc/tnc.hpp"
 
 namespace data2g::host {
 
@@ -138,6 +139,17 @@ bool Host::accept_connect(const std::string& caller, const std::string& callee) 
     return dial && dial(*accept_addr);
 }
 
+void kiss_in(kisslink::KissLink& link, int port, arq::Bytes frame, std::optional<std::int64_t> ack, int cmd) {
+    if (cmd == kisslink::APP || cmd == kisslink::APP_FILL)
+        link.enqueue_app(std::move(frame), port, ack, cmd == kisslink::APP_FILL);
+    else if (cmd == kisslink::FILL)
+        link.enqueue_fill(std::move(frame), port, ack);
+    else if (cmd == tnc::KISS_APP_CLEAR)
+        link.clear_app(port);
+    else
+        link.enqueue(std::move(frame), port, ack, cmd);
+}
+
 std::optional<std::string> Host::bcast_command(const std::vector<std::string>& args) {
     auto* link = engine.kiss();
     if (args.empty()) return std::nullopt;
@@ -160,6 +172,12 @@ std::optional<std::string> Host::bcast_command(const std::vector<std::string>& a
             std::string group;
             for (const auto& w : words) group += (group.empty() ? "" : " ") + w;
             return "BCAST PORT " + std::to_string(link->open(group, call));
+        }
+        if (kw[0] == "ROOM" && args.size() == 2) {  // docs/broadcast.md §3a
+            const int n = port(args[1]);
+            const auto r = link->room(n);
+            return "BCAST " + std::to_string(n) + " ROOM ctl=" + std::to_string(r.ctl) + " data=" + std::to_string(r.data) +
+                   " block=" + std::to_string(r.block) + " mode=" + r.mode;
         }
         if (kw[0] == "CLOSE" && args.size() == 2) {
             link->close(port(args[1]));

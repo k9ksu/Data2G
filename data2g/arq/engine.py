@@ -1221,7 +1221,7 @@ class Engine:
         other's start talked over each other), but not past busy_limit_s of it
         unbroken (a stuck BUSY). `k`: this block's samples."""
         link = self.kiss
-        if not link.queue:
+        if not link.has_starter():  # riders (app fill, fillers) wait for a burst that goes anyway
             self._kiss_busy, self._kiss_deferred = 0, False
             return None
         if busy or self.receiver.data2g_on_air:
