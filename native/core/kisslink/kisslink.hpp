@@ -37,6 +37,9 @@ inline constexpr int T_APP = 127;  // control TLV (top of the ignorable range, c
 // frame goes with it), one that only rides in a burst that goes anyway, and a data frame that only rides in the
 // slack of a burst's last data codeword. RxFrame::cmd APP: a heard burst's app bytes, ahead of its frames.
 inline constexpr int APP = 16, APP_FILL = 17, FILL = 18;
+// RxFrame::cmd FROM: a burst's sender (docs/broadcast.md §5, RXFROM), ahead of its app bytes and frames: the call
+// from its control as ASCII, empty if the control was lost. Only with KissLink::senders set
+inline constexpr int FROM = 20;
 inline constexpr std::size_t APP_MAX = 255;  // an app TLV's value: one length byte
 inline constexpr bool is_rider(int kind) { return kind == APP_FILL || kind == FILL; }
 inline constexpr std::uint8_t CMD_TAG = 0xF0;  // trailing byte CMD_TAG | cmd (0xF1..0xFF) after cobs(frame) for KISS cmd 1..15
@@ -160,6 +163,7 @@ public:
     std::map<int, Port> ports;                       // port number -> Port; 0 always
     std::vector<std::string> events;                 // statuses for the host, oldest first
     std::vector<std::pair<int, std::int64_t>> acks;  // (port, ack) of frames that went out
+    bool senders = false;  // on_burst's {port, call, FROM} items (docs/broadcast.md §5, RXFROM)
 
     // KISS P, SLOTTIME, and SETHARDWARE "MODE [AUTO] [DUP] mode" (set_mode on
     // `port`; bad ones logged); the rest ignored.

@@ -26,4 +26,16 @@ Spec: [docs/broadcast.md section 3a](docs/broadcast.md#3a-app-data-in-the-contro
 - **Executables:** the same names as the Standard Version's (`data2g-host`, `data2g-gui`); nothing
   is added or removed.
 
+## Sender reports on the KISS port (2026-12)
+
+Spec: [docs/broadcast.md section 5](docs/broadcast.md#5-host-interface), `RXFROM`.
+
+- **Host, KISS port (SetHardware text):** `RXFROM ON|OFF` (new). Host to app: SetHardware subcommand
+  `0x14` (RXFROM), the text `RXFROM call` ahead of each burst's app bytes and frames, so an app can tell
+  whose each frame is and need not repeat the sender's call inside its frames. Nothing changes on air.
+- **Code:** `data2g/kisslink.py` (`KissLink.senders`, the `FROM` item from `on_burst`), `data2g/tnc.py`,
+  `data2g/host.py`, and their native counterparts in `native/core/kisslink`, `native/core/tnc`,
+  `native/app/tcp_servers.*`, `native/app/station.cpp` and `native/bindings/`. Independent of App data:
+  it works for any broadcast group.
+
 Nothing else differs.

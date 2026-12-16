@@ -15,6 +15,7 @@ void bind_tnc(py::module_& m) {
     t.def("refs_command", [](const py::bytes& p) { return tnc::refs_command(view(p)); });
     t.def("rxmode_command", [](const py::bytes& p) { return tnc::rxmode_command(view(p)); });
     t.def("appdata_command", [](const py::bytes& p) { return tnc::appdata_command(view(p)); });
+    t.def("rxfrom_command", [](const py::bytes& p) { return tnc::rxfrom_command(view(p)); });
     t.def("app_command", [](const py::bytes& p) -> py::object {  // (kind, tag or None, bytes), as tnc.py's
         const auto c = tnc::app_command(view(p));
         if (!c) return py::none();

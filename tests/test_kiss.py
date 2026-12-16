@@ -856,3 +856,79 @@ def test_app_bytes_on_a_shifting_port_share_the_room_with_reports():
     from data2g import kisslink as K
     tlvs = K.parse_tlvs(b"".join(s.payload for s in burst.slots)[1:])
     assert tlvs[T_APP] == b"a" * 5 and K.T_REPORTS in tlvs
+
+
+# --- senders (docs/broadcast.md section 5, RXFROM) ---
+
+from data2g.kisslink import FROM  # noqa: E402
+
+
+def test_senders_lead_each_bursts_items():
+    """With `senders` set, a burst's items for each port start with its sender (cmd FROM), the call from the
+    control, ahead of its app bytes and frames; b"" when the control was lost. Unset (the default), on_burst
+    gives what it always did, and a burst with nothing for the app gets no sender either."""
+    a, b = KissLink(cap=0), KissLink(cap=0)
+    na, nb = a.open("RFCHAT", from_call="VE3/K9KSU"), b.open("RFCHAT")
+    a.set_mode(na, "n10-qpsk-r1/2")
+    b.senders = True
+    a.enqueue(b"~P 1Z hello", na)
+    a.enqueue_app(b"\x01\x02", na)
+    _, got = over_air(a, b, seed=90)
+    assert got == [(nb, b"VE3/K9KSU", FROM), (nb, b"\x01\x02", APP), (nb, b"~P 1Z hello", 0)]
+    a.enqueue_app(b"R" * 10, na)  # control-only
+    _, got = over_air(a, b, seed=91)
+    assert got == [(nb, b"VE3/K9KSU", FROM), (nb, b"R" * 10, APP)]
+    a.enqueue(b"x" * 40, na)
+    r, rx = soft_rx(a.next_burst(), {0: None})  # the control lost: whose it is, unknown
+    assert b.on_burst(r, rx) == [(nb, b"", FROM), (nb, b"x" * 40, 0)]
+    b.senders = False
+    a.enqueue(b"~P 2A again", na)
+    _, got = over_air(a, b, seed=92)
+    assert got == [(nb, b"~P 2A again", 0)]
+
+
+def test_kiss_rxfrom_frames_go_only_to_clients_that_asked():
+    """SETHARDWARE "RXFROM ON": that client gets subcommand 0x14, "RXFROM call" ("RXFROM" alone if the
+    control was lost), on the group's port, ahead of the burst's frames. Others get what they did before."""
+    import socket
+    import threading
+    import time
+
+    from data2g import tnc
+
+    for p, want in ((b"RXFROM ON\r", True), (b"rxfrom off\0", False), (b"RXMODE ON", None), (b"RXFROM", None)):
+        assert tnc.rxfrom_command(p) is want, p
+    assert tnc.rxmode_command(b"RXFROM ON") is None
+    srv = tnc.KissServer(("127.0.0.1", 0), lambda *a: None)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def readn(s, fend):
+        buf, end = b"", time.monotonic() + 5
+        while buf.count(0xC0) < fend or not buf.endswith(b"\xc0"):
+            assert time.monotonic() < end, buf
+            buf += s.recv(4096)
+        return buf
+
+    try:
+        a, b = (socket.create_connection(srv.server_address, timeout=5) for _ in range(2))
+        a.sendall(b"\xc0\x06RXFROM ON\xc0")
+        end = time.monotonic() + 5
+        while not (len(srv.rxfroms) == 1 and len(srv.clients) == 2):
+            assert time.monotonic() < end
+            time.sleep(0.01)
+        srv.send_from("K9KSU/MM", 1)
+        srv.broadcast(b"one", 1)
+        srv.send_from("", 1)
+        srv.broadcast(b"two", 1)
+        assert readn(a, 8) == (b"\xc0\x16\x14RXFROM K9KSU/MM\xc0" + b"\xc0\x10one\xc0"
+                               + b"\xc0\x16\x14RXFROM\xc0" + b"\xc0\x10two\xc0")
+        assert readn(b, 4) == b"\xc0\x10one\xc0" + b"\xc0\x10two\xc0"
+        a.close()
+        end = time.monotonic() + 5
+        while srv.rxfroms:
+            assert time.monotonic() < end
+            time.sleep(0.01)
+    finally:
+        srv.shutdown()
+        srv.close_clients()
+        srv.server_close()

@@ -32,6 +32,11 @@ fillers, enqueue_fill) only ride in a burst that goes anyway, fillers in its
 last data codeword's slack. room() is BCAST ROOM. Heard app bytes come out
 of on_burst as (port, bytes, APP), ahead of the burst's frames.
 
+Senders. With `senders` set (the host sets it, for its RXFROM ON clients:
+docs/broadcast.md section 5), on_burst starts a burst's items for each port
+with (port, call, FROM): the sender from its control, b"" if the control was
+lost, so an app can tell whose each frame is.
+
 A later format. A control in a later version, or with a critical TLV this
 station doesn't know, still says whose it is: every version keeps the header
 byte, the TLV framing, the group TLVs and codeword 0's mask (docs/broadcast.md
@@ -93,6 +98,9 @@ T_APP = 127  # control TLV (top of the ignorable range, left clear of upstream's
 # start a burst, control-only when no frame goes with it), one that only rides in a burst that goes anyway
 # (APP_FILL), and a data frame that only rides in the slack of a burst's last data codeword (FILL)
 APP, APP_FILL, FILL = 16, 17, 18
+# on_burst's item for a burst's sender (docs/broadcast.md §5, RXFROM), ahead of its app bytes and frames: the
+# call from its control as ASCII, empty if the control was lost. Only with KissLink.senders set
+FROM = 20
 RIDERS = (APP_FILL, FILL)  # never start a burst, never add a codeword
 APP_MAX = 255  # an app TLV's value: one length byte
 CMD_TAG = 0xF0  # trailing byte CMD_TAG | cmd (0xF1..0xFF) after cobs(frame) for KISS command nibble 1..15
@@ -441,6 +449,7 @@ class KissLink:
     ports: dict = field(default_factory=dict)  # port number -> Port; 0 always
     events: list = field(default_factory=list)  # statuses for the host, oldest first
     acks: list = field(default_factory=list)  # (port, ack) of frames that went out
+    senders: bool = False  # on_burst's (port, call, FROM) items (docs/broadcast.md §5, RXFROM)
     _inflight: tuple | None = None  # (the last burst handed out, its frames' (port, ack))
 
     def __post_init__(self):
@@ -935,6 +944,8 @@ class KissLink:
                     self.events.append(f"BCAST {i} LOST {lost}")
             # the app bytes first (cmd APP: the host's APP frame, docs/broadcast.md §3a), then the frames
             got = ([(app, APP)] if app else []) + frames
+            if self.senders and got:  # whose they are, first (RXFROM)
+                got = [((call or "").encode("ascii"), FROM)] + got
             return [(i, f, cmd) for i in ports for f, cmd in got]
         # control lost: a data slot passing under an open port's key says the
         # burst is that group's, and its mask where the data starts (docs/broadcast.md §2).
@@ -958,6 +969,8 @@ class KissLink:
             self.events.append(f"BCAST {i} HEARD{snr}")
             if lost:
                 self.events.append(f"BCAST {i} LOST {lost}")
+        if self.senders and frames:  # the sender went with the control: unknown (RXFROM)
+            frames = [(b"", FROM)] + frames
         return [(i, f, cmd) for i in ports for f, cmd in frames]
 
     def _learn(self, rep: bytes, frames: list, r: dict, rx, ok: list, now: float):
